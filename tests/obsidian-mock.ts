@@ -233,6 +233,13 @@ export class Notice {
 	constructor(message: string) {
 		this.message = message;
 	}
+
+	setMessage(message: string): this {
+		this.message = message;
+		return this;
+	}
+
+	hide(): void {}
 }
 
 export const Platform = {

@@ -40,6 +40,7 @@ type MarkMenuPluginLike = {
 		vault?: { getConfig?: (key: string) => unknown };
 		workspace?: { getActiveFile?: () => TFile | null };
 	};
+	ensureIndexLoaded?: () => Promise<void>;
 	clearInheritedMarksCache?: () => void;
 	recomputeInheritedMarksNow?: (reason: string) => Promise<void>;
 	scheduleInheritedMarkRecompute?: (reason: string) => void;
@@ -177,10 +178,10 @@ export function addMarkSubmenu(
 					activeFilePath,
 					isActiveFileInherited: isActiveInherited
 				});
-				const finalTargets = targets;
+				await plugin.ensureIndexLoaded?.();
 
 				try {
-					for (const p of finalTargets) {
+					for (const p of targets) {
 						if (!p) continue;
 						try {
 							changed = !!indexer.setFileMarkColor(p, color) || changed;

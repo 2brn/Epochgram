@@ -2,6 +2,7 @@ import { MarkdownView, TFile, TFolder } from "obsidian";
 import type { EpochPlugin } from "../main";
 import { computeTextHash } from "../utils";
 import { normalizeSnapshotValue } from "../indexer/snapshot-helpers";
+import { msUntilEditorIdle, recordEditorActivity } from "./editor-idle";
 
 type PendingOperation = ({ kind: "update"; path: string; force: boolean } | { kind: "delete"; path: string; folder: boolean } | { kind: "rename"; path: string; oldPath: string; folder: boolean }) & { attempts?: number };
 export interface FileEventMethods { registerFileEvents(): void; }
@@ -16,7 +17,9 @@ export const fileEventMethods: FileEventMethods = {
 		let running = false;
 		let disposed = false;
 		let dirty = false;
+		let refreshPending = false;
 		let persistFailures = 0;
+		const canProcess = () => !disposed && this.indexReady && msUntilEditorIdle(this) === 0;
 		const update = async (path: string, force: boolean): Promise<boolean> => {
 			const file = this.app.vault.getAbstractFileByPath(path);
 			if (!(file instanceof TFile) || !this.shouldIndexFile(file)) {
@@ -38,21 +41,22 @@ export const fileEventMethods: FileEventMethods = {
 			await this.indexer.processFile(file, { reason: "modify" });
 			return true;
 		};
-		const schedule = () => {
+		const schedule = (delayMs = Math.min(30000, 900 * 2 ** persistFailures)) => {
 			if (disposed || timer != null || running) return;
-			timer = window.setTimeout(() => { void flush(); }, Math.min(30000, 900 * 2 ** persistFailures));
+			timer = window.setTimeout(() => { void flush(); }, Math.max(delayMs, msUntilEditorIdle(this)));
 		};
 		const flush = async () => {
 			timer = null;
 			if (running || disposed) return;
+			// Autosave and metadata events share this queue. None may bypass the typing pause.
+			if (msUntilEditorIdle(this) > 0) { schedule(0); return; }
 			running = true;
 			let changed = false;
 			const retry: PendingOperation[] = [];
 			try {
 				await this.ensureIndexLoaded();
 				await this.waitForExcludedSync();
-				if (disposed || !this.indexReady) return;
-				for (let count = 0; count < 50 && pending.length && !disposed; count++) {
+				for (let count = 0; count < 50 && pending.length && canProcess(); count++) {
 					const operation = pending.shift()!;
 					try {
 						if (operation.kind === "update") changed = await update(operation.path, operation.force) || changed;
@@ -78,17 +82,19 @@ export const fileEventMethods: FileEventMethods = {
 					}
 				}
 				dirty ||= changed;
-				if (dirty) {
+				if (dirty && (disposed || canProcess())) {
 					// Already-applied changes must be saved even if unload happened during a read.
 					await this.persist({ skipEnsure: true });
 					dirty = false; persistFailures = 0;
-					if (!disposed) {
-						this.scheduleInheritedMarkRecompute("files");
-						this.refreshEpochViews({ forceRelated: true });
-					}
+					refreshPending = true;
+				}
+				if (refreshPending && canProcess()) {
+					refreshPending = false;
+					this.scheduleInheritedMarkRecompute("files");
+					this.refreshEpochViews({ forceRelated: true });
 				}
 			} catch (error) { persistFailures = Math.min(6, persistFailures + 1); console.error("Epochgram: File event batch failed", error); }
-			finally { if (!disposed) pending.push(...retry); running = false; if (pending.length || dirty) schedule(); }
+			finally { if (!disposed) pending.push(...retry); running = false; if (pending.length || dirty || refreshPending) schedule(); }
 		};
 		const enqueue = (operation: PendingOperation) => {
 			if (disposed) return;
@@ -109,8 +115,18 @@ export const fileEventMethods: FileEventMethods = {
 		this.vaultEventRefs.push(vault.on("delete", file => { if (!managed(file.path)) enqueue({ kind: "delete", path: file.path, folder: file instanceof TFolder }); }));
 		this.vaultEventRefs.push(vault.on("rename", (file, oldPath) => { if (!managed(file.path) && !managed(oldPath)) enqueue({ kind: "rename", path: file.path, oldPath, folder: file instanceof TFolder }); }));
 		this.metadataEventRefs.push(this.app.metadataCache.on("changed", file => { if (!managed(file.path)) enqueue({ kind: "update", path: file.path, force: true }); }));
-		this.workspaceEventRefs.push(this.app.workspace.on("editor-change", (_editor, info) => { if (info.file) enqueue({ kind: "update", path: info.file.path, force: true }); }));
+		this.workspaceEventRefs.push(this.app.workspace.on("editor-change", (_editor, info) => {
+			if (!info.file) return;
+			recordEditorActivity(this);
+			enqueue({ kind: "update", path: info.file.path, force: true });
+		}));
 		for (const ref of [...this.vaultEventRefs, ...this.metadataEventRefs, ...this.workspaceEventRefs]) this.registerEvent(ref);
-		this.register(() => { disposed = true; if (timer != null) window.clearTimeout(timer); pending.length = 0; });
+		this.register(() => {
+			disposed = true;
+			if (timer != null) window.clearTimeout(timer);
+			pending.length = 0;
+			// Finish changes already applied before the queue returned to waiting for idle.
+			if (dirty && !running) void this.persist().catch(error => console.error("Epochgram: File event batch failed", error));
+		});
 	}
 };

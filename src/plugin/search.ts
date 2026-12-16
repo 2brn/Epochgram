@@ -6,6 +6,7 @@ import { frontmatterToIndexTokens, isLikelyTextFileExtension, stripYamlFrontmatt
 import { deleteTimelineSearchCache, markTimelineSearchIndexDirty, saveTimelineSearchCache } from './timeline-search-cache'
 import { clearEpochProgress, consumeCancelRequested, setEpochProgress } from './progress'
 import { isUserEditingMarkdown } from './notice-utils'
+import { msUntilEditorIdle } from './editor-idle'
 
 type SearchPluginState = {
 	__epochUnloaded?: boolean
@@ -31,16 +32,17 @@ type FileCacheLike = {
 type IndexerWithFiles = { files?: Record<string, unknown> }
 
 export interface SearchMethods {
-	rebuildTimelineSearchIndex(): Promise<void>
+	rebuildTimelineSearchIndex(options?: { background?: boolean; signal?: AbortSignal }): Promise<void>
 	resetTimelineSearchIndex(): void
 }
 
 export const searchMethods: SearchMethods = {
-	async rebuildTimelineSearchIndex(this: EpochPlugin): Promise<void> {
-			if ((this as EpochPlugin & SearchPluginState).__epochUnloaded) return
-			if ((this as EpochPlugin & SearchPluginState).timelineSearchRebuildStartedAt) return
+	async rebuildTimelineSearchIndex(this: EpochPlugin, { background = false, signal } = {}): Promise<void> {
+			const state = this as EpochPlugin & SearchPluginState
+			const stopped = () => state.__epochUnloaded || signal?.aborted
+			if (stopped() || state.timelineSearchRebuildStartedAt) return
+			const requestedVersion = state.__timelineSearchIndexVersion ?? 0
 			try {
-				const state = this as EpochPlugin & SearchPluginState
 				if (typeof state.timelineSearchRebuildStartedAt !== 'number' || !(state.timelineSearchRebuildStartedAt > 0)) {
 					state.timelineSearchRebuildStartedAt = Date.now()
 				}
@@ -109,8 +111,9 @@ export const searchMethods: SearchMethods = {
 			// ignore
 		}
 
+		const previousVersion = state.__timelineSearchIndexVersion ?? 0
+		if (stopped() || background && previousVersion !== requestedVersion) return
 		const previousSearch = this.timelineSearchIndex
-		const previousVersion = (this as EpochPlugin & SearchPluginState).__timelineSearchIndexVersion ?? 0
 		const rebuiltSearch = new TimelineSearchIndex()
 
 		const paths: string[] = (() => {
@@ -139,10 +142,31 @@ export const searchMethods: SearchMethods = {
 			return []
 		}
 
+		let sliceStarted = performance.now()
+		const yieldBackgroundScan = async () => {
+			// Yield to the event loop even if the vault serves reads from memory.
+			do {
+				await new Promise<void>(resolve => {
+					const timer = window.setTimeout(resume, msUntilEditorIdle(this))
+					function resume() {
+						window.clearTimeout(timer)
+						signal?.removeEventListener('abort', resume)
+						resolve()
+					}
+					signal?.addEventListener('abort', resume, { once: true })
+				})
+				if (stopped()) return
+				if (consumeCancelRequested(this, 'search')) throw new Error('EPOCH_CANCELLED')
+			} while (msUntilEditorIdle(this) > 0)
+			sliceStarted = performance.now()
+		}
+
 			let scanned = 0
 			const total = paths.length
 			for (const path of paths) {
-				if ((this as EpochPlugin & SearchPluginState).__epochUnloaded) return
+				if (stopped()) return
+				if (background && (msUntilEditorIdle(this) > 0 || scanned > 0 && scanned % 64 === 0 || performance.now() - sliceStarted >= 8)) await yieldBackgroundScan()
+				if (stopped()) return
 				scanned++
 				if (Platform.isDesktop) {
 					try {
@@ -167,6 +191,7 @@ export const searchMethods: SearchMethods = {
 			try {
 				if (isLikelyTextFileExtension(abs.extension)) {
 					const raw = await this.app.vault.read(abs)
+					if (stopped()) return
 					content = stripYamlFrontmatterBlock(String(normalizeSnapshotValue(raw) ?? ''))
 				}
 			} catch {
@@ -217,7 +242,8 @@ export const searchMethods: SearchMethods = {
 			}
 		}
 
-		if ((this as EpochPlugin & SearchPluginState).__epochUnloaded) return
+		if (!stopped() && background && msUntilEditorIdle(this) > 0) await yieldBackgroundScan()
+		if (stopped()) return
 		if (consumeCancelRequested(this, 'search')) throw new Error('EPOCH_CANCELLED')
 		// Do not replace edits or a reset that happened while files were being read.
 		if (this.timelineSearchIndex !== previousSearch || ((this as EpochPlugin & SearchPluginState).__timelineSearchIndexVersion ?? 0) !== previousVersion) return
@@ -234,7 +260,7 @@ export const searchMethods: SearchMethods = {
 			// ignore
 		}
 
-		if ((this as EpochPlugin & SearchPluginState).__epochUnloaded) return
+		if (stopped()) return
 		try {
 			// If a timeline search query is active, request the view to refocus the first matching
 			// record after rebuild (same behavior as pressing Enter in the search modal).

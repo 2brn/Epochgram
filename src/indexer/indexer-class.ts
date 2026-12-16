@@ -10,13 +10,14 @@ import { resolveFrontmatterSuppressionFlags } from "./frontmatter-flags";
 import { mergeConsecutiveEntries } from "./content-merger";
 import { processFileInternal } from "./process-file";
 import { updateAggregatedEntriesInternal } from "./update-aggregated-entries";
-import type { IndexerPipeline } from "./pipeline";
+import type { AggregateUpdateOptions, IndexerPipeline } from "./pipeline";
+import { TimelineSearchIndex } from "../search/timeline-search-index";
 import { getYamlDatePropertyKey } from "../plugin/frontmatter-keys";
 import { normalizeSerializedEpochIndexForDisk } from "./disk-serialization";
 import * as updates from "./entry-updates";
 import * as review from "./review-updates";
 import { mergeFileReviewStates } from "./review-state-sync";
-import { bumpTimelineSearchIndexVersion } from "../plugin/timeline-search-cache";
+import { bumpTimelineSearchIndexVersion, markTimelineSearchIndexDirty, scheduleTimelineSearchCacheSave } from "../plugin/timeline-search-cache";
 import { removeFile, renameFile } from "./file-ops";
 
 export interface ProcessOptions {
@@ -25,17 +26,29 @@ export interface ProcessOptions {
 	skipSort?: boolean;
 }
 
+interface RebuildOptions { rebuildSearch?: boolean; }
+
+const REBUILD_SLICE_MS = 8;
+const REBUILD_SLICE_FILES = 32;
+
 export class Indexer {
 	index: EpochIndex = {};
 	revision = 0;
 	private files: Record<string, FileIndexData> = {};
 	private latestLines: Record<string, string[]> = {};
 	private lastSyntheticRefreshTodayKey: string | null = null;
+	private rebuildContext?: { searchIndex?: TimelineSearchIndex };
 	constructor(private plugin: unknown) {}
 	private getPipeline(): IndexerPipeline {
 		const getIndexer = () => this;
+		const plugin = this.plugin as EpochPlugin;
 		return {
-			plugin: this.plugin as EpochPlugin,
+			plugin,
+			rebuilding: !!this.rebuildContext,
+			get searchIndex() {
+				const rebuild = getIndexer().rebuildContext;
+				return rebuild ? rebuild.searchIndex : plugin.timelineSearchIndex;
+			},
 			get index() { return getIndexer().index; }, set index(v) { getIndexer().index = v; },
 			get files() { return getIndexer().files; }, get latestLines() { return getIndexer().latestLines; },
 			readFileContent: this.readFileContent.bind(this),
@@ -69,27 +82,43 @@ export class Indexer {
 		return true;
 	}
 	toJSON(): SerializedEpochIndex { return normalizeSerializedEpochIndexForDisk({ files: this.files, dates: sortIndex(this.index) }); }
-	async rebuildAll(files: TFile[], onProgress?: (processed: number, total: number) => void): Promise<void> {
-		this.revision++;
+	async rebuildAll(files: TFile[], onProgress?: (processed: number, total: number) => void, options: RebuildOptions = {}): Promise<void> {
+		const startRevision = ++this.revision;
 		const previousFiles = this.files;
-		const previousIndex = this.index;
-		const previousLines = this.latestLines;
-		this.files = {};
-		this.index = {};
-		this.latestLines = {};
-		try {
-			let processed = 0;
-			for (const file of files) {
-				this.checkCancellation();
-				await this.processFile(file, { reason: "rebuild", previous: previousFiles[file.path], skipSort: true });
-				onProgress?.(++processed, files.length);
-			}
+		const plugin = this.plugin as EpochPlugin;
+		const searchIndex = options.rebuildSearch !== false && plugin.timelineSearchIndex ? new TimelineSearchIndex() : undefined;
+		// View and search readers keep the last complete result while the scan yields.
+		const draft = new Indexer(this.plugin);
+		draft.rebuildContext = { searchIndex };
+		let processed = 0, sliceFiles = 0, sliceStartedAt = performance.now();
+		onProgress?.(0, files.length);
+		for (const file of files) {
 			this.checkCancellation();
-			this.index = sortIndex(this.index);
-		} catch (error) { this.files = previousFiles; this.index = previousIndex; this.latestLines = previousLines; throw error; }
+			await draft.processFile(file, { reason: "rebuild", previous: previousFiles[file.path], skipSort: true });
+			processed++;
+			onProgress?.(processed, files.length);
+			if (++sliceFiles >= REBUILD_SLICE_FILES || performance.now() - sliceStartedAt >= REBUILD_SLICE_MS) {
+				// Cached reads can settle in microtasks without letting the renderer paint.
+				await new Promise<void>(resolve => window.setTimeout(resolve, 0));
+				sliceFiles = 0;
+				sliceStartedAt = performance.now();
+			}
+		}
+		this.checkCancellation();
+		if (this.revision !== startRevision) draft.mergeReviewStates(this.toJSON());
+		this.index = sortIndex(draft.index);
+		this.files = draft.files;
+		this.latestLines = draft.latestLines;
+		this.revision++;
+		if (searchIndex) {
+			plugin.timelineSearchIndex = searchIndex;
+			markTimelineSearchIndexDirty(plugin);
+			scheduleTimelineSearchCacheSave(plugin);
+		}
+		if (plugin.indexReady !== false) plugin.scheduleInheritedMarkRecompute?.("index");
 	}
-	async reprocessAll(files: TFile[], onProgress?: (processed: number, total: number) => void): Promise<void> {
-		await this.rebuildAll(files, onProgress);
+	async reprocessAll(files: TFile[], onProgress?: (processed: number, total: number) => void, options?: RebuildOptions): Promise<void> {
+		await this.rebuildAll(files, onProgress, options);
 	}
 	private checkCancellation(): void {
 		if ((this.plugin as { __epochUnloaded?: boolean }).__epochUnloaded || (this.plugin as { __epochCancelRequestedAt?: { index?: number } }).__epochCancelRequestedAt?.index) throw Object.assign(new Error("EPOCH_CANCELLED"), { code: "EPOCH_CANCELLED" });
@@ -104,7 +133,10 @@ export class Indexer {
 		for (const [path, data] of Object.entries(this.files)) if (serialized.files[path] && mergeFileReviewStates(data, serialized.files[path])) {
 			this.updateAggregatedEntries(path, { skipSort: true }); changed = true;
 		}
-		if (changed) { this.index = sortIndex(this.index); bumpTimelineSearchIndexVersion(this.plugin as EpochPlugin); }
+		if (changed) {
+			this.index = sortIndex(this.index);
+			if (!this.rebuildContext) bumpTimelineSearchIndexVersion(this.plugin as EpochPlugin);
+		}
 		return changed;
 	}
 	getFileMarkColor(path: string): number | null { return updates.getFileMarkColor(this, path); }
@@ -159,7 +191,7 @@ export class Indexer {
 		for (let i = start; i < lines.length; i++) if (lines[i].trim()) add(lines[i], i, false);
 		return mergeConsecutiveEntries(plugin, entries, lines);
 	}
-	private updateAggregatedEntries(path: string, options: { skipSort?: boolean } = {}): void { updateAggregatedEntriesInternal(this.getPipeline(), path, options); this.revision++; }
+	private updateAggregatedEntries(path: string, options: AggregateUpdateOptions = {}): void { updateAggregatedEntriesInternal(this.getPipeline(), path, options); this.revision++; }
 	private buildMergedDates(data: FileIndexData): FileDateEntry[] {
 		const disabled = ((this.plugin as EpochPlugin).settings.summaryWordsCount ?? 0) <= 0;
 		return data.contentDates.filter(e => disabled || e.summary.trim() || e.source === "namedate" || e.source === "dateprop").sort((a, b) => a.blockStart - b.blockStart);

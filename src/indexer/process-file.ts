@@ -25,12 +25,14 @@ export async function processFileInternal(s: IndexerPipeline, file: TFile, optio
 	const isText = isLikelyTextFilePath(file.path);
 	const rawContent = isText ? await s.readFileContent(file, options.reason) : "";
 	const previous = options.previous ?? s.files[file.path] ?? createEmptyFileIndex();
+	const aggregateOptions = { skipSort: options.skipSort, appendOnly: s.rebuilding && !Object.hasOwn(s.files, file.path) };
+	const search = s.searchIndex;
 	const normalized = normalizeSnapshotValue(rawContent) ?? "";
 	const suppression = resolveFrontmatterSuppressionFlags(s.plugin, file, normalized);
 	if (suppression.noindex) {
-		if (s.plugin.timelineSearchIndex?.removeById?.(file.path)) { markTimelineSearchIndexDirty(s.plugin); scheduleTimelineSearchCacheSave(s.plugin); }
+		if (search?.removeById?.(file.path) && !s.rebuilding) { markTimelineSearchIndexDirty(s.plugin); scheduleTimelineSearchCacheSave(s.plugin); }
 		delete s.files[file.path]; delete s.latestLines[file.path];
-		s.updateAggregatedEntries(file.path, { skipSort: options.skipSort });
+		s.updateAggregatedEntries(file.path, aggregateOptions);
 		return;
 	}
 	const contentHash = isText ? computeTextHash(normalized) : undefined;
@@ -82,7 +84,6 @@ export async function processFileInternal(s: IndexerPipeline, file: TFile, optio
 	if (edit && (bodyChanged || binaryChanged)) resetReviewedAnchors(data);
 	if (previous.cdate && !useMdate && previous.anchorUsesMdate !== true) data.cdate.date = previous.cdate.date;
 	s.files[file.path] = data;
-	const search = s.plugin.timelineSearchIndex;
 	if (search?.upsert) {
 		const meta = [`ext:${file.extension}`];
 		if (data.markColor != null) meta.push(`mark:${data.markColor}`);
@@ -97,11 +98,11 @@ export async function processFileInternal(s: IndexerPipeline, file: TFile, optio
 				for (const value of values) if (typeof value === "string" && value.trim()) meta.push(value.trim());
 			}
 		}
-		if (search.upsert({ id: file.path, kind: "file", path: file.path, basename: file.basename, directory: file.parent?.path ?? "", content: stripYamlFrontmatterBlock(normalized), meta: meta.join("\n") })) {
+		if (search.upsert({ id: file.path, kind: "file", path: file.path, basename: file.basename, directory: file.parent?.path ?? "", content: stripYamlFrontmatterBlock(normalized), meta: meta.join("\n") }) && !s.rebuilding) {
 			markTimelineSearchIndexDirty(s.plugin); scheduleTimelineSearchCacheSave(s.plugin);
 		}
 	}
-	s.updateAggregatedEntries(file.path, { skipSort: options.skipSort });
+	s.updateAggregatedEntries(file.path, aggregateOptions);
 	if (isText && options.reason === "open") s.latestLines[file.path] = lines.slice(0, 2000);
 	else delete s.latestLines[file.path];
 }

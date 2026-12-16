@@ -1,4 +1,5 @@
 import type { EpochPlugin } from '../main'
+import { msUntilEditorIdle } from './editor-idle'
 
 type ParsedJsonResult<T = unknown> = {
 	value: T | null
@@ -169,10 +170,17 @@ export async function loadTimelineSearchCache(plugin: EpochPlugin): Promise<bool
 	}
 }
 
-export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void> {
+export async function saveTimelineSearchCache(plugin: EpochPlugin, options: { deferWhileTyping?: boolean } = {}): Promise<void> {
 	const runtime = getRuntime(plugin)
 	const run = async () => {
 		if (plugin.indexReady === false || runtime.__epochUnloaded) return
+		if (options.deferWhileTyping) {
+			const idleDelay = msUntilEditorIdle(plugin)
+			if (idleDelay > 0) {
+				scheduleTimelineSearchCacheSave(plugin, idleDelay)
+				return
+			}
+		}
 		try {
 			try {
 				if (runtime.__timelineSearchCacheDirty !== true) return
@@ -181,7 +189,12 @@ export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void
 			}
 
 			const p = getCachePath(plugin)
-			const serialized = plugin.timelineSearchIndex.serialize()
+			const index = plugin.timelineSearchIndex
+			const version = runtime.__timelineSearchIndexVersion
+			const clearWrittenVersion = () => {
+				if (plugin.timelineSearchIndex === index && runtime.__timelineSearchIndexVersion === version) runtime.__timelineSearchCacheDirty = false
+			}
+			const serialized = index.serialize()
 			if (!serialized) return
 			const payload = (() => {
 				let value: unknown = serialized
@@ -200,7 +213,7 @@ export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void
 			try {
 				const last = String(runtime.__timelineSearchCacheLastPayload ?? '')
 				if (last && last === payload) {
-					runtime.__timelineSearchCacheDirty = false
+					clearWrittenVersion()
 					return
 				}
 			} catch {
@@ -236,7 +249,7 @@ export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void
 			try {
 				if (typeof disk === 'string' && disk === payload) {
 					runtime.__timelineSearchCacheLastPayload = payload
-					runtime.__timelineSearchCacheDirty = false
+					clearWrittenVersion()
 					return
 				}
 			} catch {
@@ -248,7 +261,7 @@ export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void
 				runtime.__timelineSearchCacheLastPayload = payload
 				runtime.__timelineSearchCacheDiskPayload = payload
 				runtime.__timelineSearchCacheDiskLoaded = true
-				runtime.__timelineSearchCacheDirty = false
+				clearWrittenVersion()
 			} catch {
 				// ignore
 			}
@@ -302,11 +315,11 @@ export function scheduleTimelineSearchCacheSave(plugin: EpochPlugin, delayMs = 1
 				// ignore
 			}
 			try {
-				void saveTimelineSearchCache(plugin)
+				void saveTimelineSearchCache(plugin, { deferWhileTyping: true })
 			} catch {
 				// ignore
 			}
-		}, Math.max(0, Number(delayMs) || 0))
+		}, Math.max(msUntilEditorIdle(plugin), Number(delayMs) || 0))
 	} catch {
 		// ignore
 	}

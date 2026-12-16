@@ -13,7 +13,7 @@ type StartupCanvasLike = {
 
 type StartupPluginLike = {
 	noteLeaf?: StartupLeafLike | null;
-	maybeIndexOpenedFile?: (file: TFile) => void;
+	maybeIndexOpenedFile?(file: TFile): Promise<void>;
 	indexer?: { isFileKnown?(path: string): boolean };
 };
 
@@ -60,9 +60,7 @@ export function startStartupDefaultNoteRefocus(view: unknown): void {
 
 	const resolveFileFromLeafState = (leaf: StartupLeafLike | null | undefined): TFile | null => {
 		try {
-			const getViewState = leaf?.getViewState;
-			if (typeof getViewState !== "function") return null;
-			const vs = getViewState();
+			const vs = leaf?.getViewState?.();
 			const raw = vs?.state?.file ?? vs?.state?.path ?? null;
 			const path = typeof raw === "string" ? raw : "";
 			if (!path) return null;
@@ -165,14 +163,9 @@ export function startStartupDefaultNoteRefocus(view: unknown): void {
 			// Some startup flows (daily note/new note) can create/open a file without triggering
 			// a reliable file-open event until the editor gets focus. Proactively ask Epoch's
 			// indexer to process it so the timeline can focus it.
-			try {
-				const maybeIndex = state.plugin.maybeIndexOpenedFile;
-				if (typeof maybeIndex === "function") {
-					void maybeIndex(f);
-				}
-			} catch {
-				// ignore
-			}
+			void state.plugin.maybeIndexOpenedFile?.(f).catch((error: unknown) => {
+				console.error("Epochgram: Startup note indexing failed", error);
+			});
 
 			try {
 				const l0 = sourceView?.editor?.getCursor?.().line;

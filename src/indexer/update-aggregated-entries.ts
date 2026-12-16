@@ -6,12 +6,12 @@ import { extractFrontmatterDescription } from "./summarizer";
 import { resolveFrontmatterSuppressionFlags } from "./frontmatter-flags";
 import { getYamlDescriptionPropertyKey, readFrontmatterProperty } from "../plugin/frontmatter-keys";
 import { isTodayPinMode, type DateEntry, type FileDateEntry } from "./types";
-import type { IndexerPipeline } from "./pipeline";
+import type { AggregateUpdateOptions, IndexerPipeline } from "./pipeline";
 import { TFile } from "obsidian";
 import { applyReviewMutation } from "./review-state";
 
-export function updateAggregatedEntriesInternal(s: IndexerPipeline, filePath: string, options: { skipSort?: boolean } = {}): void {
-	removeEntriesForFile(s.index, filePath);
+export function updateAggregatedEntriesInternal(s: IndexerPipeline, filePath: string, options: AggregateUpdateOptions = {}): void {
+	if (!options.appendOnly) removeEntriesForFile(s.index, filePath);
 	const data = s.files[filePath];
 	if (!data) { if (!options.skipSort) s.index = sortIndex(s.index); return; }
 	const lines = s.latestLines[filePath] ?? [];
@@ -61,5 +61,5 @@ export function updateAggregatedEntriesInternal(s: IndexerPipeline, filePath: st
 	if (Number.isFinite(mtime) && mtime > 0) for (const entry of entries) entry.fileMtimeMs = mtime;
 	addEntries(s.index, entries);
 	if (!options.skipSort) s.index = sortIndex(s.index);
-	s.plugin.scheduleInheritedMarkRecompute?.("index");
+	if (!s.rebuilding) s.plugin.scheduleInheritedMarkRecompute?.("index");
 }

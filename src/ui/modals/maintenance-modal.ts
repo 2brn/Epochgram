@@ -167,8 +167,10 @@ class MaintenanceModal extends Modal {
 		}
 
 		const listEl = bodyEl.createDiv({ cls: "epoch-maintenance-list" });
+		const hasSelection = () => this.choices.some(c => c.key !== this.allKey && !c.disabled && (c.required || c.checked));
 
 		const render = (): void => {
+			confirmButton.disabled = !hasSelection();
 			listEl.empty();
 			for (const c of this.choices) {
 				const desc = (() => {
@@ -211,9 +213,6 @@ class MaintenanceModal extends Modal {
 			}
 		};
 
-		this.recomputeAllState();
-		render();
-
 		if (this.confirmWarning) {
 			this.contentEl.createDiv({
 				cls: "epoch-maintenance-warning",
@@ -228,6 +227,7 @@ class MaintenanceModal extends Modal {
 		});
 		confirmButton.setAttr("type", "button");
 		confirmButton.addEventListener("click", () => {
+			if (!hasSelection()) return;
 			const out: Record<string, boolean> = {};
 			for (const c of this.choices) {
 				if (c.key === this.allKey) continue;
@@ -243,6 +243,9 @@ class MaintenanceModal extends Modal {
 		const cancelButton = buttons.createEl("button", { text: "Cancel", cls: "mod-cancel" });
 		cancelButton.setAttr("type", "button");
 		cancelButton.addEventListener("click", () => this.finish(null));
+
+		this.recomputeAllState();
+		render();
 	}
 
 	onClose(): void {

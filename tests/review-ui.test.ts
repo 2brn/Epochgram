@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { Menu } from "obsidian";
 import type { DateEntry } from "../src/indexer/types";
 import { getEntriesForDate } from "../src/ui/entry-helpers";
 import { computeTimelineSearchResultCountAllDates } from "../src/ui/epoch-view/search-count";
@@ -6,7 +7,7 @@ import { epochViewSetShowDraftsOnly } from "../src/ui/epoch-view/filters";
 import { reviewSummaryFont, reviewSummaryOpacity } from "../src/ui/review-style";
 import { getHoverFontStrForRow } from "../src/ui/summary-rendering/normal/hover-font";
 import { computeDenseBarVisual } from "../src/ui/summary-rendering/dense";
-import { addReviewActions } from "../src/ui/menus/summary-menu/entry-actions";
+import { addPinToggle, addReviewActions } from "../src/ui/menus/summary-menu/entry-actions";
 const key = "2026-01-01", day = new Date(2026, 0, 1);
 const entry = (file: string, state?: DateEntry["reviewState"]): DateEntry => ({ date: key, file, summary: "Body", source: "cdate", blockStart: 0, blockEnd: 0, reviewState: state });
 const canvas = (): any => ({ index: { [key]: [entry("draft.md"), entry("reviewed.md", "reviewed"), entry("hidden.md", "hidden")] }, showAttachments: true, showContentDates: true, showPropDates: true, searchQuery: "", plugin: {} });
@@ -42,6 +43,20 @@ describe("review UI", () => {
 		expect(reviewSummaryOpacity(entry("h.md", "hidden"))).toBe(0.38);
 		const visual = computeDenseBarVisual({ entries: [entry("h.md", "hidden")], dayIndex: 0, xStart: 0, centerY: 0, availableWidth: 100, colTextBase: "black", colHighlight: "red", colRelated: "blue", activeFilePath: null });
 		expect(visual?.opacity).toBe(0.38);
+	});
+	it("waits for a rebuild to finish before pinning a record from the old timeline", async () => {
+		let markReady!: () => void;
+		const ready = new Promise<void>(resolve => { markReady = resolve; });
+		const plugin = { ensureIndexLoaded: () => ready, indexer: { setEntryPinned: vi.fn(() => true) }, persistIndex: vi.fn(async () => {}) };
+		const menu = new Menu();
+		const selected = entry("note.md");
+		addPinToggle(menu, { plugin, refreshIndex: vi.fn(), clearHover: vi.fn() } as any, selected, false);
+		const applying = (menu as any).items[0].onClickCb();
+		const earlyCalls = plugin.indexer.setEntryPinned.mock.calls.length;
+		markReady();
+		await applying;
+		expect(earlyCalls).toBe(0);
+		expect(plugin.indexer.setEntryPinned).toHaveBeenCalledExactlyOnceWith(selected, true);
 	});
 	it("record menus use the selected record state, not a file-level state", async () => {
 		const actions: any[] = [], p = { setEntryReview: vi.fn(async () => {}) };

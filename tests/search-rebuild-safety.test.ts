@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { TFile } from "obsidian";
 import { searchMethods } from "../src/plugin/search";
+import { recordEditorActivity } from "../src/plugin/editor-idle";
 import { TimelineSearchIndex } from "../src/search/timeline-search-index";
 function plugin(): any {
 	const files = ["a.md", "b.md"].map(path => new (TFile as any)(path, { basename: path.slice(0, -3), extension: "md" }));
@@ -15,6 +16,35 @@ function plugin(): any {
 }
 const search = (index: TimelineSearchIndex, text: string) => index.searchFileIds({ includeText: text, exactPhrases: [], excludedPhrases: [], excludeTokens: [] });
 describe("search rebuild safety", () => {
+	it("pauses a background scan when the editor becomes active during a read", async () => {
+		vi.useFakeTimers();
+		try {
+			const p = plugin();
+			p.app.vault.read.mockImplementationOnce(async () => {
+				recordEditorActivity(p);
+				return "fresh content";
+			});
+			const rebuilding = searchMethods.rebuildTimelineSearchIndex.call(p, { background: true });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(p.app.vault.read).toHaveBeenCalledOnce();
+
+			await vi.advanceTimersByTimeAsync(3000);
+			await rebuilding;
+			expect(search(p.timelineSearchIndex, "fresh")).toEqual(new Set(["a.md", "b.md"]));
+			expect(p.app.vault.adapter.write).toHaveBeenCalledOnce();
+		} finally { vi.useRealTimers(); }
+	});
+	it("keeps a reset made while a background rebuild waits for the index", async () => {
+		const p = plugin();
+		let finishLoad!: () => void;
+		p.ensureIndexLoaded.mockImplementationOnce(() => new Promise<void>(resolve => { finishLoad = resolve; }));
+		const rebuilding = searchMethods.rebuildTimelineSearchIndex.call(p, { background: true });
+		searchMethods.resetTimelineSearchIndex.call(p);
+		finishLoad();
+		await rebuilding;
+		expect(p.app.vault.read).not.toHaveBeenCalled();
+		expect(search(p.timelineSearchIndex, "fresh").size).toBe(0);
+	});
 	it("keeps the old searchable index when canceled while reading the last file", async () => {
 		const p = plugin(), previous = p.timelineSearchIndex;
 		p.app.vault.read.mockImplementation(async (file: TFile) => {

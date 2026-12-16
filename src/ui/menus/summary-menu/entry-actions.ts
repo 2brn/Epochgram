@@ -31,6 +31,7 @@ export function addReviewActions(menu: Menu, state: CanvasMenuState, entry: Date
 export function addPinToggle(menu: Menu, state: CanvasMenuState, entry: DateEntry, pinned: boolean): void {
 	menu.addItem(item => item.setTitle(pinned ? "Unpin" : "Pin").setIcon(pinned ? "pin-off" : "pin").onClick(async () => {
 		const apply = async () => {
+			await state.plugin.ensureIndexLoaded();
 			if (!state.plugin.indexer.setEntryPinned(entry, !pinned)) return;
 			state.clearHover(true); state.refreshIndex(); await state.plugin.persistIndex({ skipEnsure: true });
 		};

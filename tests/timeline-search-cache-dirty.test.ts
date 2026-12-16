@@ -51,6 +51,25 @@ describe("timeline search cache", () => {
 		expect(adapter.write).toHaveBeenCalledTimes(1);
 	});
 
+	it("still saves a rebuilt search index after a previous cache write completes", async () => {
+		const adapter = makeAdapter();
+		let finishWrite!: () => void, startWrite!: () => void;
+		const started = new Promise<void>(resolve => { startWrite = resolve; });
+		adapter.write.mockImplementationOnce(() => new Promise<void>(resolve => { finishWrite = resolve; startWrite(); }));
+		const plugin: any = { app: { vault: { configDir: "config", adapter } }, timelineSearchIndex: { serialize: () => ({ revision: 1 }) } };
+		markTimelineSearchIndexDirty(plugin);
+		const oldSave = saveTimelineSearchCache(plugin);
+		await started;
+
+		plugin.timelineSearchIndex = { serialize: () => ({ revision: 2 }) };
+		markTimelineSearchIndexDirty(plugin);
+		const newSave = saveTimelineSearchCache(plugin);
+		finishWrite();
+		await Promise.all([oldSave, newSave]);
+
+		expect(adapter.write).toHaveBeenCalledTimes(2);
+		expect(adapter.write).toHaveBeenLastCalledWith("config/plugins/epochgram/search.json", JSON.stringify({ revision: 2 }));
+	});
 	it("does not write for no-op upsert and no-op remove", async () => {
 		const configDir = "config";
 		const cachePath = `${configDir}/plugins/epochgram/search.json`;

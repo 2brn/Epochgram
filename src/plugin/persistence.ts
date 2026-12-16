@@ -8,6 +8,7 @@ import type { EpochPlugin } from "../main";
 import type { FileStatSnapshot } from "./state";
 interface PersistOptions { skipEnsure?: boolean; }
 type Stat = { mtime?: number; size?: number } | null;
+const INDEX_WRITE_RETRY_DELAYS_MS = [0, 50, 100, 200, 400, 800, 1600];
 export interface PersistenceMethods {
 	saveSettings(): Promise<void>;
 	clearEpochJsonFilesAndRebuild(): Promise<void>;
@@ -15,7 +16,7 @@ export interface PersistenceMethods {
 	persist(options?: PersistOptions): Promise<void>;
 	savePluginData(): Promise<void>;
 	saveCurrentIndexToDisk(serialized?: SerializedEpochIndex): Promise<void>;
-	writeIndexToDisk(serialized: SerializedEpochIndex): Promise<void>;
+	writeIndexToDisk(serialized?: SerializedEpochIndex): Promise<void>;
 	ensurePluginDir(): Promise<void>;
 	computeDataSignature(data: unknown): string | null;
 	statIndexFile(): Promise<Stat>;
@@ -47,7 +48,7 @@ export const persistenceMethods: PersistenceMethods = {
 		this.lastDataSignature = this.computeDataSignature(payload);
 		this.lastDataSignatureCheck = Date.now(); await this.updateDataFileStat();
 	},
-	async saveCurrentIndexToDisk(this: EpochPlugin, serialized) { await this.writeIndexToDisk(serialized ?? this.indexer.toJSON()); },
+	async saveCurrentIndexToDisk(this: EpochPlugin, serialized) { await this.writeIndexToDisk(serialized); },
 	async writeIndexToDisk(this: EpochPlugin, serialized) {
 		const runtime = this as EpochPlugin & { __epochIndexWriteQueue?: Promise<void>; lastIndexDiskSignature?: string };
 		const sourceRevision = this.indexer.revision;
@@ -61,22 +62,31 @@ export const persistenceMethods: PersistenceMethods = {
 					catch (error) { if (attempt >= 2) throw error; }
 				}
 			};
-			for (let attempt = 0; attempt < 4; attempt++) {
-				const revision = this.indexer.revision;
+			for (const [attempt, delayMs] of INDEX_WRITE_RETRY_DELAYS_MS.entries()) {
+				// Keep the write queued while a burst of Sync or editor changes settles.
+				if (delayMs) await new Promise<void>(resolve => window.setTimeout(resolve, delayMs));
 				const current = await readCurrent();
-				const snapshot = normalizeSerializedEpochIndexForDisk(attempt || sourceRevision !== revision || revision !== this.indexer.revision ? this.indexer.toJSON() : serialized);
+				const revision = this.indexer.revision;
+				const supplied = attempt === 0 && sourceRevision === revision ? serialized : undefined;
+				const snapshot = supplied ? normalizeSerializedEpochIndexForDisk(supplied) : this.indexer.toJSON();
+				let mergedReviews = false;
 				try {
 					const disk = current ? JSON.parse(current) as SerializedEpochIndex : null;
-					if (disk?.files && disk?.dates) mergeReviewStatesForSync(snapshot, disk);
+					if (disk?.files && disk?.dates) {
+						mergedReviews = true; // A malformed record may throw after some reviews were merged.
+						mergedReviews = mergeReviewStatesForSync(snapshot, disk);
+					}
 				} catch { /* A malformed current cache is rebuilt, not migrated. */ }
-				mergeReviewStatesForSync(snapshot, this.indexer.toJSON());
+				// A snapshot just taken from the live index already includes its current review states.
+				if (supplied) mergeReviewStatesForSync(snapshot, this.indexer.toJSON());
 				// The adapter has no compare-and-swap; retry if a Sync/local update is observed.
 				if (await readCurrent() !== current || this.indexer.revision !== revision) continue;
-				const payload = JSON.stringify(normalizeSerializedEpochIndexForDisk(snapshot));
+				const reconcileReviews = !!supplied || mergedReviews;
+				const payload = JSON.stringify(reconcileReviews ? normalizeSerializedEpochIndexForDisk(snapshot) : snapshot);
 				if (current !== payload) await adapter.write(this.indexFilePath, payload);
 				runtime.lastIndexDiskSignature = computeTextHash(payload);
 				const changedDuringWrite = this.indexer.revision !== revision;
-				if (this.indexer.mergeReviewStates(snapshot)) this.refreshEpochViews();
+				if (reconcileReviews && this.indexer.mergeReviewStates(snapshot)) this.refreshEpochViews();
 				const mergedRevision = this.indexer.revision;
 				if (changedDuringWrite || await readCurrent() !== payload || this.indexer.revision !== mergedRevision) continue;
 				await this.updateIndexFileStat();

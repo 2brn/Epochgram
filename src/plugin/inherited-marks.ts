@@ -1,4 +1,5 @@
 import type { EpochPlugin } from "../main";
+import { msUntilEditorIdle } from "./editor-idle";
 import { computeInheritedMarkData, type PrecomputedGraphCandidates } from "../ui/inherited-mark";
 import { getDirectLinkedPaths, getSameTagPaths } from "./similarity/graph";
 import { getEffectiveSimilarityUseLinks, getEffectiveSimilarityUseTags, getEffectiveTitleSimilarityThreshold } from "./similarity/config";
@@ -10,11 +11,20 @@ export interface InheritedMarkMethods {
 }
 export const inheritedMarkMethods: InheritedMarkMethods = {
 	scheduleInheritedMarkRecompute(this: EpochPlugin, reason) {
-		if (this.__epochInheritedMarkRecomputeTimer != null) return;
+		const explicit = reason === "mark-change";
+		if (this.__epochInheritedMarkRecomputeTimer != null) {
+			if (!explicit) return;
+			window.clearTimeout(this.__epochInheritedMarkRecomputeTimer);
+		}
 		this.__epochInheritedMarkRecomputeTimer = window.setTimeout(() => {
 			this.__epochInheritedMarkRecomputeTimer = null;
+			if (this.indexReady === false) return;
+			if (!explicit && msUntilEditorIdle(this) > 0) {
+				this.scheduleInheritedMarkRecompute(reason);
+				return;
+			}
 			void this.recomputeInheritedMarksNow(reason);
-		}, 250);
+		}, explicit ? 250 : Math.max(250, msUntilEditorIdle(this)));
 	},
 	async recomputeInheritedMarksNow(this: EpochPlugin, _reason) {
 		try {

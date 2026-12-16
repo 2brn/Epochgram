@@ -1,6 +1,24 @@
 import type { EpochPlugin } from "../main";
+import { msUntilEditorIdle } from "./editor-idle";
 
-type Runtime = EpochPlugin & { __epochSearchRefreshTimer?: number; __epochSearchRefreshRegistered?: boolean; __epochSearchRefreshDisposed?: boolean; __epochSearchRefreshRunning?: boolean; __epochSearchRefreshRequest?: number; timelineSearchRebuildStartedAt?: number };
+type Runtime = EpochPlugin & {
+	__epochSearchRefreshTimer?: number;
+	__epochSearchRefreshRegistered?: boolean;
+	__epochSearchRefreshDisposed?: boolean;
+	__epochSearchRefreshPending?: boolean;
+	__epochSearchRefreshAbort?: AbortController;
+	__epochSearchRefreshTask?: Promise<void>;
+	timelineSearchRebuildStartedAt?: number;
+};
+
+export function cancelTimelineSearchRebuild(plugin: EpochPlugin): Promise<void> | undefined {
+	const runtime = plugin as Runtime;
+	runtime.__epochSearchRefreshPending = false;
+	if (runtime.__epochSearchRefreshTimer != null) window.clearTimeout(runtime.__epochSearchRefreshTimer);
+	delete runtime.__epochSearchRefreshTimer;
+	runtime.__epochSearchRefreshAbort?.abort();
+	return runtime.__epochSearchRefreshTask;
+}
 
 /** Keep cached full-text search usable immediately, then reconcile it with vault content. */
 export function scheduleTimelineSearchRebuild(plugin: EpochPlugin): void {
@@ -10,22 +28,31 @@ export function scheduleTimelineSearchRebuild(plugin: EpochPlugin): void {
 		runtime.__epochSearchRefreshRegistered = true;
 		plugin.register?.(() => {
 			runtime.__epochSearchRefreshDisposed = true;
-			if (runtime.__epochSearchRefreshTimer != null) window.clearTimeout(runtime.__epochSearchRefreshTimer);
-			delete runtime.__epochSearchRefreshTimer;
+			void cancelTimelineSearchRebuild(plugin);
 		});
 	}
-	runtime.__epochSearchRefreshRequest = (runtime.__epochSearchRefreshRequest ?? 0) + 1;
-	if (runtime.__epochSearchRefreshRunning) return;
+	runtime.__epochSearchRefreshPending = true;
+	if (runtime.__epochSearchRefreshTask) return;
 	if (runtime.__epochSearchRefreshTimer != null) window.clearTimeout(runtime.__epochSearchRefreshTimer);
-	runtime.__epochSearchRefreshTimer = window.setTimeout(() => {
+	const refresh = () => {
 		delete runtime.__epochSearchRefreshTimer;
 		if (runtime.__epochSearchRefreshDisposed) return;
+		const delay = msUntilEditorIdle(plugin);
+		if (delay > 0) {
+			runtime.__epochSearchRefreshTimer = window.setTimeout(refresh, delay);
+			return;
+		}
 		if (runtime.timelineSearchRebuildStartedAt) { scheduleTimelineSearchRebuild(plugin); return; }
-		const request = runtime.__epochSearchRefreshRequest;
-		runtime.__epochSearchRefreshRunning = true;
-		void plugin.rebuildTimelineSearchIndex().catch(error => console.error("Epochgram: Search refresh failed", error)).finally(() => {
-			runtime.__epochSearchRefreshRunning = false;
-			if (runtime.__epochSearchRefreshRequest !== request) scheduleTimelineSearchRebuild(plugin);
-		});
-	}, 2500);
+		runtime.__epochSearchRefreshPending = false;
+		const controller = runtime.__epochSearchRefreshAbort = new AbortController();
+		runtime.__epochSearchRefreshTask = Promise.resolve()
+			.then(() => plugin.rebuildTimelineSearchIndex({ background: true, signal: controller.signal }))
+			.catch(error => console.error("Epochgram: Search refresh failed", error))
+			.finally(() => {
+				delete runtime.__epochSearchRefreshAbort;
+				delete runtime.__epochSearchRefreshTask;
+				if (runtime.__epochSearchRefreshPending) scheduleTimelineSearchRebuild(plugin);
+			});
+	};
+	runtime.__epochSearchRefreshTimer = window.setTimeout(refresh, Math.max(2500, msUntilEditorIdle(plugin)));
 }

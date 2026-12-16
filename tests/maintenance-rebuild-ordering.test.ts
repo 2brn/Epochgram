@@ -6,6 +6,7 @@ describe("maintenance rebuild ordering", () => {
 		const plugin: any = { rebuildIndexWithProgress: vi.fn(async () => { calls.push("index"); }), rebuildTimelineSearchIndex: vi.fn(async () => { calls.push("search"); }) };
 		await runRebuild(plugin, { index: true, search: true });
 		expect(calls).toEqual(["index", "search"]);
+		expect(plugin.rebuildIndexWithProgress).toHaveBeenCalledExactlyOnceWith({ rebuildSearch: false });
 	});
 	it("can rebuild search alone", async () => {
 		const plugin: any = { rebuildIndexWithProgress: vi.fn(), rebuildTimelineSearchIndex: vi.fn(async () => {}) };

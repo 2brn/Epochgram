@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TFolder } from "obsidian";
 import { makeReviewPlugin } from "./helpers/review-plugin";
 import { fileEventMethods } from "../src/plugin/file-events";
+import { inheritedMarkMethods } from "../src/plugin/inherited-marks";
+import { persistenceMethods } from "../src/plugin/persistence";
+import { markTimelineSearchIndexDirty, scheduleTimelineSearchCacheSave } from "../src/plugin/timeline-search-cache";
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => { vi.clearAllTimers(); vi.restoreAllMocks(); vi.useRealTimers(); });
@@ -16,6 +19,156 @@ async function setup(initial = { "note.md": "Body" }) {
 	return { p, events, cleanups };
 }
 describe("branch file event regression coverage", () => {
+	it.each(["editor only", "with autosave"])("waits for a typing pause before touching the index (%s)", async mode => {
+		const { p, events } = await setup();
+		Object.assign(p, persistenceMethods);
+		const [file] = p.files;
+		let buffer = p.contents[file.path];
+		const getValue = vi.fn(() => buffer);
+		p.app.workspace.getActiveViewOfType.mockReturnValue({ file, editor: { getValue } });
+
+		for (let edit = 1; edit <= 13; edit++) {
+			buffer = `Live draft ${edit}`;
+			events.get("workspace:editor-change")!({}, { file });
+			if (mode === "with autosave" && edit % 4 === 0) {
+				p.contents[file.path] = buffer;
+				file.stat.mtime++;
+				events.get("vault:modify")!(file);
+				events.get("metadataCache:changed")!(file);
+			}
+			await vi.advanceTimersByTimeAsync(200);
+		}
+
+		expect({
+			editorReads: getValue.mock.calls.length,
+			cacheWrites: p.app.vault.adapter.write.mock.calls.length,
+			viewRefreshes: p.refreshEpochViews.mock.calls.length
+		}).toEqual({ editorReads: 0, cacheWrites: 0, viewRefreshes: 0 });
+
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(getValue).toHaveBeenCalledOnce();
+		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		expect(JSON.parse(p.stored.get(p.indexFilePath)).files[file.path].cdate.summary).toBe(buffer);
+	});
+	it("does not save during a brief hesitation between typing bursts", async () => {
+		const { p, events } = await setup();
+		const [file] = p.files;
+		events.get("workspace:editor-change")!({}, { file });
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(p.persist).not.toHaveBeenCalled();
+
+		events.get("workspace:editor-change")!({}, { file });
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(p.persist).toHaveBeenCalledOnce();
+	});
+	it("checks for new keystrokes after waiting for the index", async () => {
+		const { p, events } = await setup();
+		const [file] = p.files;
+		const getValue = vi.fn(() => "Live draft");
+		p.app.workspace.getActiveViewOfType.mockReturnValue({ file, editor: { getValue } });
+		let finishLoading!: () => void;
+		const loading = new Promise<void>(resolve => { finishLoading = resolve; });
+		p.ensureIndexLoaded = vi.fn(() => loading);
+
+		events.get("workspace:editor-change")!({}, { file });
+		await vi.advanceTimersByTimeAsync(2600);
+		expect(p.ensureIndexLoaded).toHaveBeenCalledOnce();
+		events.get("workspace:editor-change")!({}, { file });
+		finishLoading();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(getValue).not.toHaveBeenCalled();
+
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(getValue).toHaveBeenCalledOnce();
+		expect(p.persist).toHaveBeenCalledOnce();
+	});
+	it("defers a save when typing resumes during a read, but commits the completed edit on unload", async () => {
+		const { p, events, cleanups } = await setup();
+		const [file] = p.files;
+		let finishRead!: (content: string) => void;
+		p.app.vault.read.mockImplementationOnce(() => new Promise<string>(resolve => { finishRead = resolve; }));
+
+		events.get("metadataCache:changed")!(file);
+		await vi.advanceTimersByTimeAsync(901);
+		events.get("workspace:editor-change")!({}, { file });
+		finishRead("Completed read");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(p.indexer.getFileIndexData(file.path).cdate.summary).toBe("Completed read");
+		expect(p.persist).not.toHaveBeenCalled();
+
+		cleanups.forEach(cleanup => cleanup());
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(p.persist).toHaveBeenCalledOnce();
+		expect(p.refreshEpochViews).not.toHaveBeenCalled();
+	});
+	it("defers the redraw if typing resumes during an in-flight save", async () => {
+		const { p, events } = await setup();
+		const [file] = p.files;
+		let finishSave!: () => void;
+		p.persist.mockImplementationOnce(() => new Promise<void>(resolve => { finishSave = resolve; }));
+
+		events.get("workspace:editor-change")!({}, { file });
+		await vi.advanceTimersByTimeAsync(2600);
+		expect(p.persist).toHaveBeenCalledOnce();
+		events.get("workspace:editor-change")!({}, { file });
+		finishSave();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(p.refreshEpochViews).not.toHaveBeenCalled();
+
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(p.persist).toHaveBeenCalledTimes(2);
+		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+	});
+	it("delays a scheduled search-cache write and mark refresh when typing resumes", async () => {
+		const { p, events } = await setup();
+		Object.assign(p, inheritedMarkMethods);
+		const recompute = vi.spyOn(p, "recomputeInheritedMarksNow").mockResolvedValue(undefined);
+		const serialize = vi.spyOn(p.timelineSearchIndex, "serialize");
+		markTimelineSearchIndexDirty(p);
+		scheduleTimelineSearchCacheSave(p, 250);
+		p.scheduleInheritedMarkRecompute("index");
+
+		await vi.advanceTimersByTimeAsync(200);
+		events.get("workspace:editor-change")!({}, { file: p.files[0] });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(serialize).not.toHaveBeenCalled();
+		expect(recompute).not.toHaveBeenCalled();
+
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(serialize).toHaveBeenCalledOnce();
+		expect(recompute).toHaveBeenCalled();
+	});
+	it("checks for typing again before an already queued search-cache write", async () => {
+		const { p, events } = await setup();
+		const serialize = vi.spyOn(p.timelineSearchIndex, "serialize");
+		let finishPreviousWrite!: () => void;
+		const previousWrite = new Promise<void>(resolve => { finishPreviousWrite = resolve; });
+		p.__timelineSearchCacheWritePromise = previousWrite;
+		markTimelineSearchIndexDirty(p);
+		scheduleTimelineSearchCacheSave(p, 250);
+
+		await vi.advanceTimersByTimeAsync(251);
+		expect(p.__timelineSearchCacheWritePromise).not.toBe(previousWrite);
+		events.get("workspace:editor-change")!({}, { file: p.files[0] });
+		finishPreviousWrite();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(serialize).not.toHaveBeenCalled();
+
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(serialize).toHaveBeenCalledOnce();
+	});
+	it("lets an explicit mark change take priority over background mark work", async () => {
+		const { p, events } = await setup();
+		Object.assign(p, inheritedMarkMethods);
+		const recompute = vi.spyOn(p, "recomputeInheritedMarksNow").mockResolvedValue(undefined);
+
+		events.get("workspace:editor-change")!({}, { file: p.files[0] });
+		p.scheduleInheritedMarkRecompute("index");
+		p.scheduleInheritedMarkRecompute("mark-change");
+		await vi.advanceTimersByTimeAsync(251);
+
+		expect(recompute).toHaveBeenCalledExactlyOnceWith("mark-change");
+	});
 	it("indexes previously excluded descendants renamed into an included folder", async () => {
 		const { p, events } = await setup({ "excluded/note.md": "Body" });
 		p.indexer.removeFile("excluded/note.md");
@@ -63,6 +216,47 @@ describe("branch file event regression coverage", () => {
 		for (let i = 0; i < 20; i++) await Promise.resolve();
 		expect(p.persist).toHaveBeenCalledOnce();
 		expect(p.indexer.getFileIndexData("note.md").cdate.summary).toContain("Last edit");
+	});
+	it("saves an opened file after several concurrent index changes", async () => {
+		const { p } = await setup({ "opened.md": "Just opened", "other.md": "Other note" });
+		Object.assign(p, persistenceMethods);
+		const [opened, other] = p.files;
+		p.indexer.removeFile(opened.path);
+		p.stored.set(p.indexFilePath, JSON.stringify(p.indexer.toJSON()));
+		const quietAt = Date.now() + 120;
+		let edits = 0;
+		p.app.vault.adapter.read.mockImplementation(async (path: string) => {
+			if (Date.now() < quietAt) {
+				p.indexer.setFileReviewState(other.path, ++edits % 2 === 0 ? "reviewed" : "hidden");
+			}
+			return p.stored.get(path);
+		});
+
+		await Promise.all([
+			expect(p.maybeIndexOpenedFile(opened)).resolves.toBeUndefined(),
+			vi.advanceTimersByTimeAsync(1000)
+		]);
+
+		const saved = JSON.parse(p.stored.get(p.indexFilePath));
+		expect(edits).toBeGreaterThan(1);
+		expect(saved.files[opened.path]).toBeDefined();
+		expect(saved.files[other.path].cdate.reviewState).toBe(edits % 2 === 0 ? "reviewed" : "hidden");
+	});
+	it("retries an unsaved open-file update without reparsing the note on reopen", async () => {
+		const { p } = await setup();
+		Object.assign(p, persistenceMethods);
+		const [file] = p.files;
+		p.indexer.removeFile(file.path);
+		p.stored.set(p.indexFilePath, JSON.stringify(p.indexer.toJSON()));
+		p.app.vault.adapter.write.mockRejectedValueOnce(new Error("write failed"));
+
+		await expect(p.maybeIndexOpenedFile(file)).rejects.toThrow("write failed");
+		expect(p.indexer.isFileKnown(file.path)).toBe(true);
+		p.app.vault.read.mockClear();
+		await p.maybeIndexOpenedFile(file);
+
+		expect(p.app.vault.read).not.toHaveBeenCalled();
+		expect(JSON.parse(p.stored.get(p.indexFilePath)).files[file.path]).toBeDefined();
 	});
 	it("does not reparse or persist a known file simply because it is reopened", async () => {
 		const { p } = await setup();

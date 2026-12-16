@@ -1,12 +1,11 @@
 import { Notice, Platform, TFile } from "obsidian";
-import { TimelineSearchIndex } from "../search/timeline-search-index";
 import type { SerializedEpochIndex } from "../indexer/types";
 import type { EpochPlugin } from "../main";
 import { clearEpochProgress, setEpochProgress } from "./progress";
 import { hydrateTimelineSearchIndexFromLoadedState } from "./timeline-search-hydration";
-import { bumpTimelineSearchIndexVersion, loadTimelineSearchCache, markTimelineSearchIndexDirty, saveTimelineSearchCache } from "./timeline-search-cache";
+import { bumpTimelineSearchIndexVersion, loadTimelineSearchCache, saveTimelineSearchCache } from "./timeline-search-cache";
 import { scheduleTimelineSearchRebuild } from "./search-rebuild-scheduler";
-interface IndexOperationOptions { skipEnsure?: boolean; suppressNotices?: boolean; }
+interface IndexOperationOptions { skipEnsure?: boolean; suppressNotices?: boolean; rebuildSearch?: boolean; }
 export interface IndexingMethods {
 	rebuildIndexWithProgress(options?: IndexOperationOptions): Promise<void>;
 	refreshIndexSmartWithProgress(options?: IndexOperationOptions): Promise<void>;
@@ -19,7 +18,16 @@ export interface IndexingMethods {
 	getIndexableFiles(): TFile[];
 	removePathsFromIndex(paths: string[]): boolean;
 }
-type Runtime = EpochPlugin & { __epochStartupIndexPromise?: Promise<void>; __epochUnloaded?: boolean; __epochIndexOperationPromise?: Promise<void>; __epochCancelRequestedAt?: { index?: number }; __epochTimelineSearchFocusToken?: number; __epochInheritedMarkStartupScheduled?: boolean; __epochIndexOnOpenInFlight?: Set<string> };
+type Runtime = EpochPlugin & {
+	__epochStartupIndexPromise?: Promise<void>;
+	__epochUnloaded?: boolean;
+	__epochIndexOperationPromise?: Promise<void>;
+	__epochCancelRequestedAt?: { index?: number };
+	__epochTimelineSearchFocusToken?: number;
+	__epochInheritedMarkStartupScheduled?: boolean;
+	__epochIndexOnOpenInFlight?: Set<string>;
+	__epochIndexOnOpenDirtyRevision?: number;
+};
 export const indexingMethods: IndexingMethods = {
 	async rebuildIndexWithProgress(this: EpochPlugin, options) { await this.runIndexOperation("rebuild", options); },
 	async refreshIndexSmartWithProgress(this: EpochPlugin, options) { await this.runIndexOperation("refresh", options); },
@@ -37,37 +45,48 @@ export const indexingMethods: IndexingMethods = {
 			await this.ensureIndexLoaded();
 		}
 		if (runtime.__epochIndexOperationPromise) return runtime.__epochIndexOperationPromise;
+		const rebuildSearch = options.rebuildSearch !== false;
 		const started = Date.now();
+		const showMobileProgress = Platform.isMobile && mode === "rebuild" && !options.skipEnsure;
+		let mobileProgress: Notice | undefined, lastProgressAt = -Infinity;
 		const progress = (processed: number, total: number) => {
-			if (options.suppressNotices || Date.now() - started < (Platform.isMobile ? 10000 : 1000)) return;
-			if (Platform.isDesktop) setEpochProgress(this, "index", `Indexing… ${processed}/${total}`);
+			if (options.suppressNotices || runtime.__epochUnloaded) return;
+			const now = Date.now();
+			if (now - lastProgressAt < 150 && processed !== total) return;
+			const text = `Indexing… ${processed}/${total}`;
+			if (showMobileProgress) {
+				if (mobileProgress) mobileProgress.setMessage(`Epochgram: ${text}`);
+				else mobileProgress = new Notice(`Epochgram: ${text}`, 0);
+			} else if (Platform.isDesktop && now - started >= 1000) setEpochProgress(this, "index", text);
+			else return;
+			lastProgressAt = now;
 		};
 		this.indexReady = false;
 		const operation = Promise.resolve().then(async () => {
-			const previousSearch = this.timelineSearchIndex;
-			this.timelineSearchIndex = new TimelineSearchIndex();
 			try {
 				try {
-					if (mode === "rebuild") await this.indexer.rebuildAll(this.getIndexableFiles(), progress);
-					else await this.indexer.reprocessAll(this.getIndexableFiles(), progress);
+					const files = this.getIndexableFiles();
+					if (mode === "rebuild") await this.indexer.rebuildAll(files, progress, { rebuildSearch });
+					else await this.indexer.reprocessAll(files, progress, { rebuildSearch });
 					if (runtime.__epochUnloaded) throw new Error("EPOCH_CANCELLED");
 				} catch (error) {
-					this.timelineSearchIndex = previousSearch;
-					bumpTimelineSearchIndexVersion(this);
 					if (error instanceof Error && error.message === "EPOCH_CANCELLED") return;
 					throw error;
 				}
 				// Computation is complete; committing caches is not cancellable.
 				clearEpochProgress(this, "index");
+				mobileProgress?.setMessage("Epochgram: Saving index…");
 				await this.persist({ skipEnsure: true });
 				this.indexReady = true;
-				markTimelineSearchIndexDirty(this);
-				await saveTimelineSearchCache(this);
-				if (mode === "rebuild") runtime.__epochTimelineSearchFocusToken = Number(runtime.__epochTimelineSearchFocusToken ?? 0) + 1;
+				if (rebuildSearch) {
+					await saveTimelineSearchCache(this);
+					if (mode === "rebuild") runtime.__epochTimelineSearchFocusToken = Number(runtime.__epochTimelineSearchFocusToken ?? 0) + 1;
+				}
 				if (!options.suppressNotices && !runtime.__epochUnloaded) new Notice(mode === "rebuild" ? "Epochgram index rebuilt" : "Epochgram index refreshed");
 			} finally {
 				this.indexReady = true;
 				if (runtime.__epochCancelRequestedAt) delete runtime.__epochCancelRequestedAt.index;
+				mobileProgress?.hide();
 				clearEpochProgress(this, "index");
 				if (!runtime.__epochUnloaded) { this.scheduleInheritedMarkRecompute("index"); this.refreshEpochViews(); }
 			}
@@ -87,17 +106,26 @@ export const indexingMethods: IndexingMethods = {
 		if (!runtime.__epochInheritedMarkStartupScheduled) { runtime.__epochInheritedMarkStartupScheduled = true; this.scheduleInheritedMarkRecompute("startup"); }
 	},
 	async maybeIndexOpenedFile(this: EpochPlugin, file) {
-		if (!file?.path || !this.shouldIndexFile(file)) return;
+		const path = file?.path;
+		if (!path || !this.shouldIndexFile(file)) return;
 		const runtime = this as Runtime;
 		const pending = runtime.__epochIndexOnOpenInFlight ??= new Set();
-		if (pending.has(file.path)) return;
-		pending.add(file.path);
+		if (pending.has(path)) return;
+		pending.add(path);
 		try {
 			await this.ensureIndexLoaded(); await this.waitForExcludedSync();
-			if (!this.shouldIndexFile(file) || this.indexer.isFileKnown(file.path)) return;
-			await this.indexer.processFile(file, { reason: "open" });
-			await this.persist({ skipEnsure: true }); this.refreshEpochViews();
-		} finally { pending.delete(file.path); }
+			if (runtime.__epochUnloaded || file.path !== path || !this.shouldIndexFile(file)) return;
+			if (!this.indexer.isFileKnown(path)) {
+				await this.indexer.processFile(file, { reason: "open" });
+				runtime.__epochIndexOnOpenDirtyRevision = this.indexer.revision;
+			}
+			// A known file can still have unsaved changes if an earlier save failed.
+			const dirtyRevision = runtime.__epochIndexOnOpenDirtyRevision;
+			if (dirtyRevision === undefined) return;
+			await this.persist({ skipEnsure: true });
+			if (runtime.__epochIndexOnOpenDirtyRevision === dirtyRevision) delete runtime.__epochIndexOnOpenDirtyRevision;
+			if (!runtime.__epochUnloaded) this.refreshEpochViews();
+		} finally { pending.delete(path); }
 	},
 	async initializeIndex(this: EpochPlugin) {
 		try {

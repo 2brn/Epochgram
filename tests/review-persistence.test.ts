@@ -1,9 +1,27 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { makeReviewPlugin } from "./helpers/review-plugin";
 import { persistenceMethods } from "../src/plugin/persistence";
 import { pollingMethods } from "../src/plugin/polling";
 
 describe("review persistence and Sync", () => {
+	it("captures the current index only once during an uncontended save", async () => {
+		const p = await makeReviewPlugin(); Object.assign(p, persistenceMethods);
+		p.stored.set(p.indexFilePath, JSON.stringify(p.indexer.toJSON()));
+		p.indexer.setFileReviewState("note.md", "reviewed");
+		const snapshot = vi.spyOn(p.indexer, "toJSON");
+
+		await p.persistIndex();
+		expect(snapshot).toHaveBeenCalledOnce();
+		expect(JSON.parse(p.stored.get(p.indexFilePath)).files["note.md"].cdate.reviewState).toBe("reviewed");
+	});
+	it("preserves the newer live review state when explicitly saving an older snapshot", async () => {
+		const p = await makeReviewPlugin(); Object.assign(p, persistenceMethods);
+		const stale = p.indexer.toJSON();
+		p.indexer.setFileReviewState("note.md", "hidden");
+
+		await p.writeIndexToDisk(stale);
+		expect(JSON.parse(p.stored.get(p.indexFilePath)).files["note.md"].cdate.reviewState).toBe("hidden");
+	});
 	it("retries a transient disk read failure without dropping the pending write", async () => {
 		const p = await makeReviewPlugin(); Object.assign(p, persistenceMethods);
 		p.stored.set(p.indexFilePath, JSON.stringify(p.indexer.toJSON()));
