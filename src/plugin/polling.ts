@@ -6,6 +6,7 @@ import { scheduleTimelineSearchRebuild } from "./search-rebuild-scheduler";
 import { bumpTimelineSearchIndexVersion } from "./timeline-search-cache";
 import { mergeReviewStatesForSync } from "../indexer/review-state-sync";
 import { msUntilEditorIdle } from "./editor-idle";
+import { beginIndexRefresh } from "./progress";
 interface PollOptions { forceIndex?: boolean; forceData?: boolean; }
 type PollRuntime = EpochPlugin & { __epochUnloaded?: boolean; __epochIndexWriteQueue?: Promise<void>; lastIndexDiskSignature?: string };
 type DeferredPoll = { timer: number | null; options: PollOptions | null };
@@ -95,22 +96,26 @@ export const pollingMethods: PollingMethods = {
 		const runtime = this as PollRuntime;
 		if (runtime.__epochIndexWriteQueue) await runtime.__epochIndexWriteQueue;
 		if (runtime.__epochUnloaded) return;
-		const revision = this.indexer.revision;
-		const disk = await this.loadIndexFromDisk();
-		if (runtime.__epochUnloaded || this.indexLoadPromise || this.indexer.revision !== revision) return;
-		if (!disk) { await this.updateIndexFileStat(); return; }
-		const diskSignature = computeTextHash(JSON.stringify(disk));
-		const reconciled = mergeReviewStatesForSync(disk, this.indexer.toJSON());
-		await this.indexer.load(disk);
-		if (runtime.__epochUnloaded) return;
-		runtime.lastIndexDiskSignature = diskSignature;
-		if (reconciled) await this.saveCurrentIndexToDisk();
-		if (runtime.__epochUnloaded) return;
-		// Preserve full-text documents while the updated vault is reconciled in the background.
-		scheduleTimelineSearchRebuild(this); bumpTimelineSearchIndexVersion(this);
-		this.scheduleInheritedMarkRecompute("index-disk-reload");
-		this.indexReady = true; await this.updateIndexFileStat();
-		if (!runtime.__epochUnloaded) { this.refreshEpochViews(); void this.ensureExcludedSync(); }
+		const finishRefresh = beginIndexRefresh(this);
+		try {
+			const revision = this.indexer.revision;
+			const disk = await this.loadIndexFromDisk();
+			if (runtime.__epochUnloaded || this.indexLoadPromise || this.indexer.revision !== revision) return;
+			if (!disk) { await this.updateIndexFileStat(); return; }
+			const diskSignature = computeTextHash(JSON.stringify(disk));
+			const reconciled = mergeReviewStatesForSync(disk, this.indexer.toJSON());
+			await this.indexer.load(disk);
+			finishRefresh();
+			if (runtime.__epochUnloaded) return;
+			runtime.lastIndexDiskSignature = diskSignature;
+			if (reconciled) await this.saveCurrentIndexToDisk();
+			if (runtime.__epochUnloaded) return;
+			// Preserve full-text documents while the updated vault is reconciled in the background.
+			scheduleTimelineSearchRebuild(this); bumpTimelineSearchIndexVersion(this);
+			this.scheduleInheritedMarkRecompute("index-disk-reload");
+			this.indexReady = true; await this.updateIndexFileStat();
+			if (!runtime.__epochUnloaded) { this.refreshEpochViews(); void this.ensureExcludedSync(); }
+		} finally { finishRefresh(); }
 	},
 	async reloadIndexFromPluginData(this: EpochPlugin) {
 		const runtime = this as PollRuntime;

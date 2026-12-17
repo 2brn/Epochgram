@@ -1,8 +1,9 @@
-import { MarkdownView, TFile, TFolder } from "obsidian";
+import { MarkdownView, Platform, TFile, TFolder } from "obsidian";
 import type { EpochPlugin } from "../main";
 import { computeTextHash } from "../utils";
 import { normalizeSnapshotValue } from "../indexer/snapshot-helpers";
 import { msUntilEditorIdle, recordEditorActivity } from "./editor-idle";
+import { beginIndexRefresh } from "./progress";
 
 type PendingOperation = ({ kind: "update"; path: string; force: boolean } | { kind: "delete"; path: string; folder: boolean } | { kind: "rename"; path: string; oldPath: string; folder: boolean }) & { attempts?: number };
 export interface FileEventMethods { registerFileEvents(): void; }
@@ -19,7 +20,16 @@ export const fileEventMethods: FileEventMethods = {
 		let dirty = false;
 		let refreshPending = false;
 		let persistFailures = 0;
+		let finishRefresh: (() => void) | undefined;
+		const desktop = Platform.isDesktop;
 		const canProcess = () => !disposed && this.indexReady && msUntilEditorIdle(this) === 0;
+		const clearRefresh = () => { finishRefresh?.(); finishRefresh = undefined; };
+		const refreshViewsIfReady = () => {
+			if (!refreshPending || !canProcess()) return;
+			refreshPending = false;
+			this.scheduleInheritedMarkRecompute("files");
+			this.refreshEpochViews({ forceRelated: true });
+		};
 		const update = async (path: string, force: boolean): Promise<boolean> => {
 			const file = this.app.vault.getAbstractFileByPath(path);
 			if (!(file instanceof TFile) || !this.shouldIndexFile(file)) {
@@ -82,17 +92,19 @@ export const fileEventMethods: FileEventMethods = {
 					}
 				}
 				dirty ||= changed;
+				if (desktop) {
+					// Publish once per changed batch, independently of cache saves and their retries.
+					refreshPending ||= changed;
+					refreshViewsIfReady();
+					if (!pending.length && !retry.length && !refreshPending) clearRefresh();
+				}
 				if (dirty && (disposed || canProcess())) {
 					// Already-applied changes must be saved even if unload happened during a read.
 					await this.persist({ skipEnsure: true });
 					dirty = false; persistFailures = 0;
-					refreshPending = true;
+					if (!desktop) refreshPending = true;
 				}
-				if (refreshPending && canProcess()) {
-					refreshPending = false;
-					this.scheduleInheritedMarkRecompute("files");
-					this.refreshEpochViews({ forceRelated: true });
-				}
+				if (!desktop) refreshViewsIfReady();
 			} catch (error) { persistFailures = Math.min(6, persistFailures + 1); console.error("Epochgram: File event batch failed", error); }
 			finally { if (!disposed) pending.push(...retry); running = false; if (pending.length || dirty || refreshPending) schedule(); }
 		};
@@ -101,6 +113,7 @@ export const fileEventMethods: FileEventMethods = {
 			const previous = pending[pending.length - 1];
 			if (operation.kind === "update" && previous?.kind === "update" && previous.path === operation.path) previous.force ||= operation.force;
 			else pending.push(operation);
+			if (desktop) finishRefresh ??= beginIndexRefresh(this);
 			schedule();
 		};
 		const managed = (path: string): boolean => {
@@ -125,6 +138,7 @@ export const fileEventMethods: FileEventMethods = {
 			disposed = true;
 			if (timer != null) window.clearTimeout(timer);
 			pending.length = 0;
+			clearRefresh();
 			// Finish changes already applied before the queue returned to waiting for idle.
 			if (dirty && !running) void this.persist().catch(error => console.error("Epochgram: File event batch failed", error));
 		});

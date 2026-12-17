@@ -1,7 +1,7 @@
 import { Notice, Platform, TFile } from "obsidian";
 import type { SerializedEpochIndex } from "../indexer/types";
 import type { EpochPlugin } from "../main";
-import { clearEpochProgress, setEpochProgress } from "./progress";
+import { beginIndexRefresh, clearEpochProgress, setEpochProgress } from "./progress";
 import { hydrateTimelineSearchIndexFromLoadedState } from "./timeline-search-hydration";
 import { bumpTimelineSearchIndexVersion, loadTimelineSearchCache, saveTimelineSearchCache } from "./timeline-search-cache";
 import { scheduleTimelineSearchRebuild } from "./search-rebuild-scheduler";
@@ -61,6 +61,7 @@ export const indexingMethods: IndexingMethods = {
 			else return;
 			lastProgressAt = now;
 		};
+		const finishRefresh = beginIndexRefresh(this);
 		this.indexReady = false;
 		const operation = Promise.resolve().then(async () => {
 			try {
@@ -74,6 +75,7 @@ export const indexingMethods: IndexingMethods = {
 					throw error;
 				}
 				// Computation is complete; committing caches is not cancellable.
+				finishRefresh();
 				clearEpochProgress(this, "index");
 				mobileProgress?.setMessage("Epochgram: Saving index…");
 				await this.persist({ skipEnsure: true });
@@ -87,6 +89,7 @@ export const indexingMethods: IndexingMethods = {
 				this.indexReady = true;
 				if (runtime.__epochCancelRequestedAt) delete runtime.__epochCancelRequestedAt.index;
 				mobileProgress?.hide();
+				finishRefresh();
 				clearEpochProgress(this, "index");
 				if (!runtime.__epochUnloaded) { this.scheduleInheritedMarkRecompute("index"); this.refreshEpochViews(); }
 			}
@@ -116,8 +119,11 @@ export const indexingMethods: IndexingMethods = {
 			await this.ensureIndexLoaded(); await this.waitForExcludedSync();
 			if (runtime.__epochUnloaded || file.path !== path || !this.shouldIndexFile(file)) return;
 			if (!this.indexer.isFileKnown(path)) {
-				await this.indexer.processFile(file, { reason: "open" });
-				runtime.__epochIndexOnOpenDirtyRevision = this.indexer.revision;
+				const finishRefresh = beginIndexRefresh(this);
+				try {
+					await this.indexer.processFile(file, { reason: "open" });
+					runtime.__epochIndexOnOpenDirtyRevision = this.indexer.revision;
+				} finally { finishRefresh(); }
 			}
 			// A known file can still have unsaved changes if an earlier save failed.
 			const dirtyRevision = runtime.__epochIndexOnOpenDirtyRevision;
@@ -128,6 +134,7 @@ export const indexingMethods: IndexingMethods = {
 		} finally { pending.delete(path); }
 	},
 	async initializeIndex(this: EpochPlugin) {
+		const finishRefresh = beginIndexRefresh(this);
 		try {
 			const disk = await this.loadIndexFromDisk();
 			await this.indexer.load(disk);
@@ -140,7 +147,7 @@ export const indexingMethods: IndexingMethods = {
 			return this.indexHasContent(disk);
 		} catch {
 			await this.indexer.load(undefined); return false;
-		}
+		} finally { finishRefresh(); }
 	},
 	async loadIndexFromDisk(this: EpochPlugin) {
 		try {

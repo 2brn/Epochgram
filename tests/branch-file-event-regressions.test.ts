@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TFolder } from "obsidian";
+import { Platform, TFolder } from "obsidian";
 import { makeReviewPlugin } from "./helpers/review-plugin";
+import { mountStatusBar } from "./helpers/status-bar";
 import { fileEventMethods } from "../src/plugin/file-events";
 import { inheritedMarkMethods } from "../src/plugin/inherited-marks";
 import { persistenceMethods } from "../src/plugin/persistence";
@@ -16,11 +17,12 @@ async function setup(initial = { "note.md": "Body" }) {
 	}
 	Object.assign(p, { vaultEventRefs: [], workspaceEventRefs: [], metadataEventRefs: [], registerEvent: vi.fn(), register: (fn: () => void) => cleanups.push(fn), getManagedFileType: () => null });
 	fileEventMethods.registerFileEvents.call(p);
-	return { p, events, cleanups };
+	const status = mountStatusBar(p);
+	return { p, events, cleanups, status };
 }
 describe("branch file event regression coverage", () => {
 	it.each(["editor only", "with autosave"])("waits for a typing pause before touching the index (%s)", async mode => {
-		const { p, events } = await setup();
+		const { p, events, status } = await setup();
 		Object.assign(p, persistenceMethods);
 		const [file] = p.files;
 		let buffer = p.contents[file.path];
@@ -44,10 +46,15 @@ describe("branch file event regression coverage", () => {
 			cacheWrites: p.app.vault.adapter.write.mock.calls.length,
 			viewRefreshes: p.refreshEpochViews.mock.calls.length
 		}).toEqual({ editorReads: 0, cacheWrites: 0, viewRefreshes: 0 });
+		expect(status.el.textContent).toBe("Refreshing index...");
+		expect(status.el.setAttribute.mock.calls.filter(([key]) => key === "aria-label")).toEqual([
+			["aria-label", ""], ["aria-label", "Refreshing index..."]
+		]);
 
 		await vi.advanceTimersByTimeAsync(3000);
 		expect(getValue).toHaveBeenCalledOnce();
 		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		expect(status.el.hidden).toBe(true);
 		expect(JSON.parse(p.stored.get(p.indexFilePath)).files[file.path].cdate.summary).toBe(buffer);
 	});
 	it("does not save during a brief hesitation between typing bursts", async () => {
@@ -101,23 +108,45 @@ describe("branch file event regression coverage", () => {
 		expect(p.persist).toHaveBeenCalledOnce();
 		expect(p.refreshEpochViews).not.toHaveBeenCalled();
 	});
-	it("defers the redraw if typing resumes during an in-flight save", async () => {
-		const { p, events } = await setup();
+	it("redraws before an in-flight save and defers the next batch until typing stops", async () => {
+		const { p, events, status } = await setup();
 		const [file] = p.files;
 		let finishSave!: () => void;
 		p.persist.mockImplementationOnce(() => new Promise<void>(resolve => { finishSave = resolve; }));
 
 		events.get("workspace:editor-change")!({}, { file });
+		expect(status.el.hidden).toBe(false);
 		await vi.advanceTimersByTimeAsync(2600);
 		expect(p.persist).toHaveBeenCalledOnce();
+		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		expect(status.el.hidden).toBe(true);
 		events.get("workspace:editor-change")!({}, { file });
 		finishSave();
 		await vi.advanceTimersByTimeAsync(0);
-		expect(p.refreshEpochViews).not.toHaveBeenCalled();
+		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		expect(status.el.textContent).toBe("Refreshing index...");
 
 		await vi.advanceTimersByTimeAsync(3000);
 		expect(p.persist).toHaveBeenCalledTimes(2);
-		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		expect(p.refreshEpochViews).toHaveBeenCalledTimes(2);
+		expect(status.el.hidden).toBe(true);
+	});
+	it("keeps the existing redraw timing and does not add a status bar item on mobile", async () => {
+		const desktop = Platform.isDesktop;
+		Platform.isDesktop = false;
+		try {
+			const { p, events, status } = await setup();
+			let finishSave!: () => void;
+			p.persist.mockImplementationOnce(() => new Promise<void>(resolve => { finishSave = resolve; }));
+			events.get("metadataCache:changed")!(p.files[0]);
+			await vi.advanceTimersByTimeAsync(901);
+			expect(p.persist).toHaveBeenCalledOnce();
+			expect(p.refreshEpochViews).not.toHaveBeenCalled();
+			expect(status.add).not.toHaveBeenCalled();
+			finishSave();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		} finally { Platform.isDesktop = desktop; }
 	});
 	it("delays a scheduled search-cache write and mark refresh when typing resumes", async () => {
 		const { p, events } = await setup();
@@ -180,12 +209,16 @@ describe("branch file event regression coverage", () => {
 		expect(p.persist).toHaveBeenCalledOnce();
 	});
 	it("preserves review decisions when renaming already-indexed descendants", async () => {
-		const { p, events } = await setup({ "old/note.md": "Body" });
+		const { p, events, status } = await setup({ "old/note.md": "Body" });
 		p.indexer.setFileReviewState("old/note.md", "hidden");
 		p.files[0].path = "new/note.md"; p.contents["new/note.md"] = "Body";
-		events.get("vault:rename")!(new TFolder("new"), "old"); await vi.advanceTimersByTimeAsync(901);
+		events.get("vault:rename")!(new TFolder("new"), "old");
+		expect(status.el.textContent).toBe("Refreshing index...");
+		await vi.advanceTimersByTimeAsync(901);
 		expect(p.indexer.isFileKnown("old/note.md")).toBe(false);
 		expect(p.indexer.getFileReviewState("new/note.md")).toBe("hidden");
+		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		expect(status.el.hidden).toBe(true);
 	});
 	it("retries a transient file read failure instead of dropping the event", async () => {
 		const { p, events } = await setup(); vi.spyOn(console, "error").mockImplementation(() => {});
@@ -195,16 +228,44 @@ describe("branch file event regression coverage", () => {
 		await vi.advanceTimersByTimeAsync(901);
 		expect(p.indexer.getFileIndexData("note.md").cdate.summary).toContain("Recovered edit"); expect(p.persist).toHaveBeenCalledOnce();
 	});
-	it("retries persistence when a processed event's first write fails", async () => {
-		const { p, events } = await setup(); vi.spyOn(console, "error").mockImplementation(() => {});
+	it("retries a failed cache write without showing status or redrawing again", async () => {
+		const { p, events, status } = await setup(); vi.spyOn(console, "error").mockImplementation(() => {});
 		p.persist.mockRejectedValueOnce(new Error("temporary write failure"));
 		p.contents["note.md"] = "Changed body";
 		events.get("metadataCache:changed")!(p.files[0]);
 		await vi.advanceTimersByTimeAsync(901);
-		expect(p.persist).toHaveBeenCalledTimes(1);
+		expect(p.persist).toHaveBeenCalledOnce();
+		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		expect(status.el.hidden).toBe(true);
+		status.el.setAttribute.mockClear();
 		await vi.advanceTimersByTimeAsync(1801);
 		expect(p.persist).toHaveBeenCalledTimes(2);
+		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		expect(status.el.setAttribute).not.toHaveBeenCalled();
 		expect(p.indexer.getFileIndexData("note.md").cdate.summary).toContain("Changed body");
+	});
+	it("keeps status visible across batches without redrawing a no-op", async () => {
+		const initial = Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`note-${i}.md`, "Body"]));
+		const { p, events, status } = await setup(initial);
+		for (const file of p.files.slice(0, 50)) events.get("metadataCache:changed")!(file);
+		events.get("vault:modify")!(p.files[50]); // Unchanged stats.
+		await vi.advanceTimersByTimeAsync(901);
+		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		expect(status.el.textContent).toBe("Refreshing index...");
+		await vi.advanceTimersByTimeAsync(901);
+		expect(p.refreshEpochViews).toHaveBeenCalledOnce();
+		expect(status.el.hidden).toBe(true);
+	});
+	it("stays visible through file-operation retries, then clears silently if they are exhausted", async () => {
+		const { p, events, status } = await setup(); vi.spyOn(console, "error").mockImplementation(() => {});
+		p.app.vault.read.mockRejectedValue(new Error("read failed"));
+		events.get("metadataCache:changed")!(p.files[0]);
+		await vi.advanceTimersByTimeAsync(1801);
+		expect(status.el.textContent).toBe("Refreshing index...");
+		await vi.advanceTimersByTimeAsync(901);
+		expect(status.el.hidden).toBe(true);
+		expect(p.refreshEpochViews).not.toHaveBeenCalled();
+		expect(p.persist).not.toHaveBeenCalled();
 	});
 	it("persists an in-flight edit even when unload happens before its read resolves", async () => {
 		const { p, events, cleanups } = await setup();
