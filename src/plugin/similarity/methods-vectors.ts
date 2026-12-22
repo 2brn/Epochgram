@@ -28,7 +28,9 @@ export const methodsVectors: Pick<
 	},
 
 	async removeVector(this: EpochPlugin, filePath: string): Promise<void> {
+		const indexer = this.indexer;
 		const store = await readStore(this);
+		if (this.indexer !== indexer) return;
 		if (store.files[filePath]) {
 			delete store.files[filePath];
 			await writeStore(this, store);
@@ -36,7 +38,9 @@ export const methodsVectors: Pick<
 	},
 
 	async renameVector(this: EpochPlugin, oldPath: string, newPath: string): Promise<void> {
+		const indexer = this.indexer;
 		const store = await readStore(this);
+		if (this.indexer !== indexer) return;
 		const existing = store.files[oldPath];
 		if (!existing) return;
 		delete store.files[oldPath];

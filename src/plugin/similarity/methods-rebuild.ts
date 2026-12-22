@@ -121,6 +121,7 @@ function finishFullRebuild(plugin: EpochPlugin): void {
 
 async function rebuildSemanticVectorsWithProgress(plugin: EpochPlugin): Promise<void> {
 	const state = plugin as SimilarityRebuildPluginState;
+	const indexer = plugin.indexer;
 	if (!hasSimilarityAccess(plugin)) return;
 	if (!embeddingsAllowed()) return;
 	if (!embeddingsSimilarityEnabled(plugin)) return;
@@ -178,6 +179,7 @@ async function rebuildSemanticVectorsWithProgress(plugin: EpochPlugin): Promise<
 		reuseVectorByHash = null;
 	}
 
+	if (plugin.indexer !== indexer) return;
 	const store: SimilarityRebuildWorkingStore = { model: modelId, dim: 0, files: {} };
 	await writeStore(plugin, store);
 
@@ -191,6 +193,7 @@ async function rebuildSemanticVectorsWithProgress(plugin: EpochPlugin): Promise<
 	let processed = 0;
 	let lastWriteAt = now();
 	for (const f of files) {
+		if (plugin.indexer !== indexer) return;
 		try {
 			if (Platform.isDesktop && consumeCancelRequested(plugin, "semanticBuild")) {
 				break;
@@ -208,6 +211,7 @@ async function rebuildSemanticVectorsWithProgress(plugin: EpochPlugin): Promise<
 			// ignore
 		}
 
+		if (plugin.indexer !== indexer) return;
 		if (
 			shouldShowSimilarityProgressNotice(plugin) &&
 			!isUserEditingMarkdown(plugin.app) &&
@@ -226,6 +230,7 @@ async function rebuildSemanticVectorsWithProgress(plugin: EpochPlugin): Promise<
 		}
 	}
 
+	if (plugin.indexer !== indexer) return;
 	await writeStore(plugin, store);
 	scheduleSimilarityNoticeAfterGrace(
 		plugin,

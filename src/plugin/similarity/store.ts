@@ -53,6 +53,7 @@ export async function readStore(plugin: EpochPlugin): Promise<SimilarityStore> {
 		return state.similarityIndex;
 	}
 
+	const indexer = plugin.indexer;
 	const modelId = getSimilarityModelId(plugin);
 	const empty: SimilarityStore = { model: modelId, dim: 0, files: {} };
 
@@ -63,6 +64,7 @@ export async function readStore(plugin: EpochPlugin): Promise<SimilarityStore> {
 	try {
 		const vectorsFilePath = state.vectorsFilePath ?? "";
 		const exists = await plugin.app.vault.adapter.exists(vectorsFilePath);
+		if (plugin.indexer !== indexer) return empty;
 		if (!exists) {
 			state.similarityIndex = empty;
 			state.similarityVectorsLoaded = true;
@@ -70,6 +72,7 @@ export async function readStore(plugin: EpochPlugin): Promise<SimilarityStore> {
 		}
 
 		const raw = await plugin.app.vault.adapter.read(vectorsFilePath);
+		if (plugin.indexer !== indexer) return empty;
 		const parsed = asRecord(JSON.parse(raw || "{}"));
 		const models = asRecord(parsed.models);
 		const modelRecord = asRecord(models[modelId]);
@@ -83,23 +86,26 @@ export async function readStore(plugin: EpochPlugin): Promise<SimilarityStore> {
 		state.similarityVectorsLoaded = true;
 		return store;
 	} catch {
-		state.similarityIndex = empty;
-		state.similarityVectorsLoaded = true;
+		if (plugin.indexer === indexer) {
+			state.similarityIndex = empty;
+			state.similarityVectorsLoaded = true;
+		}
 		return empty;
 	}
 }
 
 export async function writeStore(plugin: EpochPlugin, store: SimilarityStore): Promise<void> {
 	const state = asPluginState(plugin);
+	const path = state.vectorsFilePath ?? "";
+	const indexer = plugin.indexer;
 	try {
 		await state.ensurePluginDir?.();
 
 		let disk: SimilarityStoreDiskV2 = { models: {} };
 		try {
-			const vectorsFilePath = state.vectorsFilePath ?? "";
-			const exists = await plugin.app.vault.adapter.exists(vectorsFilePath);
+			const exists = await plugin.app.vault.adapter.exists(path);
 			if (exists) {
-				const raw = await plugin.app.vault.adapter.read(vectorsFilePath);
+				const raw = await plugin.app.vault.adapter.read(path);
 				const parsed = asRecord(JSON.parse(raw || "{}"));
 				const models = asRecord(parsed.models);
 				for (const [modelId, modelValue] of Object.entries(models)) {
@@ -121,7 +127,9 @@ export async function writeStore(plugin: EpochPlugin, store: SimilarityStore): P
 		}
 
 		disk.models[store.model] = { dim: store.dim, files };
-		await plugin.app.vault.adapter.write(state.vectorsFilePath ?? "", JSON.stringify(disk));
+		if (plugin.indexer !== indexer) return;
+		await plugin.app.vault.adapter.write(path, JSON.stringify(disk));
+		if (plugin.indexer !== indexer) return;
 		try {
 			state.similarityStoreRev = (typeof state.similarityStoreRev === "number" ? state.similarityStoreRev : 0) + 1;
 		} catch {

@@ -27,6 +27,7 @@ const SYNC_SAFE_SETTING_KEYS = [
 	"yamlDescriptionProperty",
 	"summaryWordsCount",
 	"filenameWordsCount",
+	"useObsidianConfigFolder",
 	"summarizeAI",
 	"generateEpochs",
 	"openAiBridgeOnStartup",

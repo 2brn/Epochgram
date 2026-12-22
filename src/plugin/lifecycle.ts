@@ -19,6 +19,7 @@ import { onViewUnload } from "./view/leaf-actions";
 import { hasAiBridgeAccess, hasVerifiedEntitlement, isTrackChangesEffective } from "./pro-feature-state";
 import { wrapNoticeError } from "./notice-utils";
 import { maybeOpenWhatsNewOnStartup } from "./whats-new";
+import { getEpochgramDataPaths } from "./storage-paths";
 import {
 	mergeSyncedSettingsWithLocalActivation,
 	readLocalActivationState
@@ -55,11 +56,6 @@ type LifecycleRuntime = EpochPlugin & {
 	refreshAiBridgeStatusBar?: () => void;
 	refreshAiBridgeProgress?: () => void;
 	similarityStartupAt?: number;
-	vectorsFilePath?: string;
-	termSimilarityFilePath?: string;
-	epochSummariesFilePath?: string;
-	updateVectorsFileStat?: () => Promise<void>;
-	updateTermSimilarityFileStat?: () => Promise<void>;
 	similarityLastVectorsEnabled?: boolean;
 	similarityLastZeroShotMinScore?: number;
 	registerObsidianProtocolHandler?: (protocol: string, callback: (params: Record<string, string>) => void) => void;
@@ -122,22 +118,7 @@ export const lifecycleMethods: LifecycleMethods = {
 
 		this.registerCustomIcons();
 		this.pluginDirPath = normalizePath(`${this.app.vault.configDir}/plugins/${this.manifest.id}`);
-		this.indexFilePath = normalizePath(`${this.app.vault.configDir}/epochgram-index.json`);
 		this.dataFilePath = normalizePath(`${this.pluginDirPath}/data.json`);
-		runtime.vectorsFilePath = normalizePath(`${this.app.vault.configDir}/epochgram-semantics.json`);
-		// Topic classifications (separate from semantic vectors).
-		runtime.termSimilarityFilePath = normalizePath(`${this.app.vault.configDir}/epochgram-topics.json`);
-		runtime.epochSummariesFilePath = normalizePath(`${this.app.vault.configDir}/epochgram-summaries.json`);
-		try {
-			await runtime.updateVectorsFileStat?.();
-		} catch {
-			// ignore
-		}
-		try {
-			await runtime.updateTermSimilarityFileStat?.();
-		} catch {
-			// ignore
-		}
 
 		const saved = (await this.loadData()) as PersistedPluginData | null;
 		this.lastDataSignature = this.computeDataSignature(saved);
@@ -148,6 +129,12 @@ export const lifecycleMethods: LifecycleMethods = {
 			DEFAULT_SETTINGS,
 			mergeSyncedSettingsWithLocalActivation(saved?.settings ?? {}, readLocalActivationState(this))
 		);
+		Object.assign(this, getEpochgramDataPaths(this));
+		await Promise.all([
+			this.updateVectorsFileStat(),
+			this.updateTermSimilarityFileStat(),
+			this.updateEpochSummariesFileStat()
+		]);
 		const settingsRuntime = this.settings as unknown as LifecycleSettingsRuntime;
 		const prevInstallId = String(settingsRuntime.installId ?? "");
 		this.ensureDeviceIdentity();

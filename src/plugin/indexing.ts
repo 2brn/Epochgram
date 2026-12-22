@@ -1,4 +1,6 @@
 import { Notice, Platform, TFile } from "obsidian";
+import { Indexer } from "../indexer/indexer";
+import { TimelineSearchIndex } from "../search/timeline-search-index";
 import type { SerializedEpochIndex } from "../indexer/types";
 import type { EpochPlugin } from "../main";
 import { normalizeSerializedEpochIndexForDisk } from "../indexer/disk-serialization";
@@ -17,7 +19,16 @@ import {
 	setEpochProgress
 } from "./progress";
 import { hydrateTimelineSearchIndexFromLoadedState } from "./timeline-search-hydration";
-import { bumpTimelineSearchIndexVersion, loadTimelineSearchCache, saveTimelineSearchCache } from "./timeline-search-cache";
+import {
+	bumpTimelineSearchIndexVersion,
+	loadTimelineSearchCache,
+	resetTimelineSearchCacheState,
+	saveTimelineSearchCache
+} from "./timeline-search-cache";
+import { flushDeferredEditPersist } from "./file-events";
+import { clearSemanticRuntimeState, clearTopicRuntimeState } from "./maintenance/reset-helpers";
+import { getEpochgramDataPaths } from "./storage-paths";
+import { restartSimilarityStartupMaintenance } from "./similarity/startup-maintenance";
 import { isTrackChangesEffective } from "./pro-feature-state";
 import { getYamlPropertyForFile, setYamlPropertyForFile } from "./note-frontmatter";
 import { getEpochMarkColorSet } from "../ui/mark-colors";
@@ -49,10 +60,13 @@ type IndexingPluginState = EpochPlugin & {
 	scheduleInheritedMarkRecompute?: (reason: string) => void;
 	__timelineSearchAutoRebuildScheduled?: boolean;
 	rebuildTimelineSearchIndex?: () => Promise<void>;
+	termSimilarityIndex?: unknown;
+	termSimilarityLoaded?: boolean;
 	settings: EpochPlugin["settings"] & { completedMigrations?: string[] };
 };
 
 const FRONTMATTER_SYNC_MIGRATION_ID = "1.7.0-frontmatter-pin-mark-sync";
+const storageSwitches = new WeakMap<EpochPlugin, Promise<void>>();
 
 function hasCompletedMigration(state: IndexingPluginState, migrationId: string): boolean {
 	try {
@@ -157,7 +171,8 @@ export interface IndexingMethods {
 	runIndexOperation(mode: "rebuild" | "refresh", options?: IndexOperationOptions): Promise<void>;
 	ensureIndexLoaded(): Promise<void>;
 	maybeIndexOpenedFile(file: TFile): Promise<void>;
-	initializeIndex(): Promise<boolean>;
+	initializeIndex(options?: { saveSettings?: boolean }): Promise<boolean>;
+	applyEpochgramStorageSetting(): Promise<void>;
 	loadIndexFromDisk(): Promise<SerializedEpochIndex | undefined>;
 	indexHasContent(serialized: SerializedEpochIndex | undefined): boolean;
 	getIndexableFiles(): TFile[];
@@ -192,6 +207,7 @@ export const indexingMethods: IndexingMethods = {
 		if (!skipEnsure) {
 			await this.ensureIndexLoaded();
 		}
+		const indexer = this.indexer;
 		try {
 			state.timelineSearchIndex?.clear?.();
 		} catch {
@@ -203,6 +219,7 @@ export const indexingMethods: IndexingMethods = {
 		}
 		this.refreshExcludedMatchers();
 		await this.waitForExcludedSync();
+		if (this.indexer !== indexer) return;
 
 		const files = this.getIndexableFiles();
 		const progressLabel = mode === "rebuild" ? "Indexing…" : "Indexing…";
@@ -285,6 +302,7 @@ export const indexingMethods: IndexingMethods = {
 				}
 				throw e;
 			}
+			if (this.indexer !== indexer) return;
 			if (baseline && mode === "rebuild" && isTrackChangesEffective(this)) {
 				const cleared = this.indexer.clearTrackedChanges();
 				const reset = this.indexer.resetTrackedBaseline();
@@ -297,10 +315,12 @@ export const indexingMethods: IndexingMethods = {
 					// ignore
 				}
 			}
-			await this.persist({ skipEnsure: true });
+			if (this.indexer === indexer) await this.persist({ skipEnsure: true });
 		} finally {
-			state.indexReady = true;
-			state.indexLoadPromise = null;
+			if (this.indexer === indexer) {
+				state.indexReady = true;
+				state.indexLoadPromise = null;
+			}
 			try {
 				if (state.__epochCancelRequestedAt) {
 					delete state.__epochCancelRequestedAt.index;
@@ -319,7 +339,7 @@ export const indexingMethods: IndexingMethods = {
 				clearEpochProgress(this, "index", 1500);
 			}
 		}
-		if (cancelled) return;
+		if (cancelled || this.indexer !== indexer) return;
 
 		if (baseline && mode === "rebuild" && isTrackChangesEffective(this)) {
 			if (baselineCleanup) {
@@ -435,7 +455,77 @@ export const indexingMethods: IndexingMethods = {
 		}
 	},
 
-	async initializeIndex(this: EpochPlugin): Promise<boolean> {
+	async applyEpochgramStorageSetting(this: EpochPlugin): Promise<void> {
+		const prior = storageSwitches.get(this) ?? Promise.resolve();
+		const next = prior.catch(() => undefined).then(async () => {
+			if (!this.indexFilePath || this.indexFilePath === getEpochgramDataPaths(this).indexFilePath) return;
+			await this.ensureIndexLoaded();
+			await this.waitForExcludedSync();
+			await flushDeferredEditPersist(this);
+			if (this.aiBridgePersistTimer != null) {
+				window.clearTimeout(this.aiBridgePersistTimer);
+				this.aiBridgePersistTimer = null;
+				await this.persist({ skipEnsure: true });
+			}
+			await saveTimelineSearchCache(this);
+			await this.waitForIndexWrites();
+
+			const paths = getEpochgramDataPaths(this);
+			if (this.indexFilePath === paths.indexFilePath) return;
+			const state = this as IndexingPluginState;
+			(this.aiBridge as { clearQueue?: () => void } | null)?.clearQueue?.();
+			clearSemanticRuntimeState(this);
+			clearTopicRuntimeState(this);
+			this.similarityIndex = null;
+			this.similarityVectorsLoaded = false;
+			state.termSimilarityIndex = null;
+			state.termSimilarityLoaded = false;
+			this.clearInheritedMarksCache();
+			state.__epochInheritedMarkStartupScheduled = false;
+			state.__timelineSearchAutoRebuildScheduled = false;
+			resetTimelineSearchCacheState(this);
+
+			// Do not reconcile with the previous folder's index or caches.
+			this.indexer = new Indexer(this);
+			this.timelineSearchIndex = new TimelineSearchIndex();
+			Object.assign(this, paths);
+			this.indexReady = false;
+			this.storageIndexLoading = true;
+			let hasIndex = false;
+			const load = (async () => {
+				hasIndex = await this.initializeIndex({ saveSettings: false });
+				await Promise.all([
+					this.updateVectorsFileStat(),
+					this.updateTermSimilarityFileStat(),
+					this.updateEpochSummariesFileStat()
+				]);
+			})();
+			this.indexLoadPromise = load;
+			try {
+				await load;
+				this.storageIndexLoading = false;
+				this.indexLoadPromise = null;
+				if (!hasIndex) {
+					await this.rebuildIndexWithProgress({ skipEnsure: true, baseline: true, suppressNotices: true });
+				}
+			} finally {
+				this.storageIndexLoading = false;
+				this.indexReady = true;
+				this.indexLoadPromise = null;
+				this.refreshEpochViews({ forceSemanticRelated: true });
+				void this.ensureExcludedSync();
+			}
+			void restartSimilarityStartupMaintenance(this).catch(() => undefined);
+		});
+		storageSwitches.set(this, next);
+		try {
+			await next;
+		} finally {
+			if (storageSwitches.get(this) === next) storageSwitches.delete(this);
+		}
+	},
+
+	async initializeIndex(this: EpochPlugin, { saveSettings = true } = {}): Promise<boolean> {
 		try {
 			const diskIndex = await this.loadIndexFromDisk();
 			if (diskIndex) {
@@ -461,9 +551,10 @@ export const indexingMethods: IndexingMethods = {
 							const state = this as IndexingPluginState;
 							if (state.__timelineSearchAutoRebuildScheduled !== true && Platform.isDesktop) {
 								state.__timelineSearchAutoRebuildScheduled = true;
+								const indexer = this.indexer;
 								window.setTimeout(() => {
 									try {
-										void state.rebuildTimelineSearchIndex?.();
+										if (this.indexer === indexer) void state.rebuildTimelineSearchIndex?.();
 									} catch {
 										// ignore
 									}
@@ -480,7 +571,7 @@ export const indexingMethods: IndexingMethods = {
 					// ignore
 				}
 				await this.updateIndexFileStat();
-				await this.savePluginData(sanitized);
+				if (saveSettings) await this.savePluginData(sanitized);
 				return this.indexHasContent(sanitized);
 			}
 
@@ -493,7 +584,7 @@ export const indexingMethods: IndexingMethods = {
 				// ignore
 			}
 			await this.updateIndexFileStat();
-			await this.savePluginData();
+			if (saveSettings) await this.savePluginData();
 			return false;
 		} catch (error) {
 			void error;
@@ -506,16 +597,17 @@ export const indexingMethods: IndexingMethods = {
 				// ignore
 			}
 			await this.updateIndexFileStat();
-			await this.savePluginData();
+			if (saveSettings) await this.savePluginData();
 			return false;
 		}
 	},
 
 	async loadIndexFromDisk(this: EpochPlugin): Promise<SerializedEpochIndex | undefined> {
 		try {
-			const exists = await this.app.vault.adapter.exists(this.indexFilePath);
+			const path = this.indexFilePath;
+			const exists = await this.app.vault.adapter.exists(path);
 			if (!exists) return undefined;
-			const raw = await this.app.vault.adapter.read(this.indexFilePath);
+			const raw = await this.app.vault.adapter.read(path);
 			if (!raw) return undefined;
 			const parsed = JSON.parse(raw) as SerializedEpochIndex;
 			if (!parsed?.dates || !parsed?.files) return undefined;

@@ -42,6 +42,11 @@ export const settingsHandlerMethods: SettingsHandlerMethods = {
 	async onSettingsChanged(this: EpochPlugin, key: keyof EpochSettings): Promise<void> {
 		await this.saveSettings();
 
+		if (key === "useObsidianConfigFolder") {
+			await this.applyEpochgramStorageSetting();
+			return;
+		}
+
 			const sanitizeNoticeMessage = (value: string): string => {
 				const raw = String(value ?? "").replace(/\r/g, "").trim();
 				if (!raw) return "";

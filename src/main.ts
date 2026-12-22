@@ -49,8 +49,11 @@ class EpochPluginImpl extends Plugin {
 	indexFilePath = "";
 	dataFilePath = "";
 	vectorsFilePath = "";
+	termSimilarityFilePath = "";
 	epochSummariesFilePath = "";
+	timelineSearchFilePath = "";
 	pluginDirEnsured = false;
+	storageIndexLoading = false;
 	indexLoadPromise: Promise<void> | null = null;
 	indexReady = false;
 	indexFileStat: FileStatSnapshot = { mtime: null, size: null };

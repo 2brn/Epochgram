@@ -162,7 +162,9 @@ export const methodsTopic: Pick<
 	},
 
 	async removeTermSimilarity(this: EpochPlugin, filePath: string): Promise<void> {
+		const indexer = this.indexer;
 		const store = await readTermStore(this);
+		if (this.indexer !== indexer) return;
 		if (store.files[filePath]) {
 			delete store.files[filePath];
 			await writeTermStore(this, store);
@@ -170,7 +172,9 @@ export const methodsTopic: Pick<
 	},
 
 	async renameTermSimilarity(this: EpochPlugin, oldPath: string, newPath: string): Promise<void> {
+		const indexer = this.indexer;
 		const store = await readTermStore(this);
+		if (this.indexer !== indexer) return;
 		const existing = store.files[oldPath];
 		if (!existing) return;
 		delete store.files[oldPath];
@@ -220,12 +224,9 @@ export const methodsTopic: Pick<
 		}
 
 		const runtime = this as unknown as TopicMethodsRuntime;
-		try {
-			await readTermStore(this);
-		} catch {
-			// ignore
-		}
+		const indexer = this.indexer;
 		const store = await readTermStore(this);
+		if (this.indexer !== indexer) return;
 
 		const classifiedPaths = new Set<string>();
 		const explicitPaths = new Set<string>();

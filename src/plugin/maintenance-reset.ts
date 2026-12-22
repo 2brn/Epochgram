@@ -602,6 +602,11 @@ export async function runReset(plugin: EpochPlugin, sel: ResetSelection, options
 			}
 		}
 
+		if (sel.settings) {
+			// Reset any chosen data in the original folder before switching to the default.
+			await plugin.applyEpochgramStorageSetting?.();
+		}
+
 		try {
 			if (selectedLabels.length > 0) {
 				new Notice(`Epochgram: Reset done (${selectedLabels.join(", ")})`, 1500);

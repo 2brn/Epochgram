@@ -1,10 +1,6 @@
 import { normalizePath, TFile } from "obsidian";
 import type { EpochPlugin } from "../main";
-
-type PluginDataPaths = {
-	vectorsFilePath?: string;
-	termSimilarityFilePath?: string;
-};
+import { isEpochgramConfigFile } from "./storage-paths";
 
 type VaultConfigLike = {
 	getConfig?: (key: string) => unknown;
@@ -35,20 +31,18 @@ export interface ExclusionMethods {
 export const exclusionMethods: ExclusionMethods = {
 	isPluginDataFile(this: EpochPlugin, path: string): boolean {
 		const normalized = normalizePath(path);
-		const pluginData = this as EpochPlugin & PluginDataPaths;
 		if (normalized === this.indexFilePath) return true;
-		if (normalized === normalizePath(String(pluginData.vectorsFilePath || ""))) return true;
-		if (normalized === normalizePath(String(pluginData.termSimilarityFilePath || ""))) return true;
-		return normalized.startsWith(`${this.pluginDirPath}/`);
+		if (normalized === this.vectorsFilePath) return true;
+		if (normalized === this.termSimilarityFilePath) return true;
+		return normalized.startsWith(`${this.pluginDirPath}/`) || isEpochgramConfigFile(this, normalized);
 	},
 
 	getManagedFileType(this: EpochPlugin, path: string): "index" | "data" | "vectors" | "termSimilarity" | null {
 		const normalized = normalizePath(path);
-		const pluginData = this as EpochPlugin & PluginDataPaths;
 		if (normalized === this.indexFilePath) return "index";
 		if (normalized === this.dataFilePath) return "data";
-		if (normalized === normalizePath(String(pluginData.vectorsFilePath || ""))) return "vectors";
-		if (normalized === normalizePath(String(pluginData.termSimilarityFilePath || ""))) return "termSimilarity";
+		if (normalized === this.vectorsFilePath) return "vectors";
+		if (normalized === this.termSimilarityFilePath) return "termSimilarity";
 		return null;
 	},
 

@@ -111,47 +111,9 @@ function findDefaultVaultPluginsDirs(repoRoot) {
 	return found;
 }
 
-function replaceDir(dstDir, options = {}) {
-	const preserve = Array.isArray(options.preserve) ? options.preserve : [];
-	const preserved = new Map();
-	const isSelfDir = (() => {
-		try {
-			return path.resolve(dstDir) === path.resolve(process.cwd());
-		} catch {
-			return false;
-		}
-	})();
-	if (fs.existsSync(dstDir) && preserve.length > 0) {
-		for (const name of preserve) {
-			try {
-				const p = path.join(dstDir, name);
-				if (fs.existsSync(p) && fs.statSync(p).isFile()) {
-					preserved.set(name, fs.readFileSync(p));
-				}
-			} catch {
-				// ignore
-			}
-		}
-	}
-	// If deploying into the repo directory itself (common when developing inside a vault plugin dir),
-	// never delete the directory. Just overwrite the packaged files in-place.
-	if (fs.existsSync(dstDir) && !isSelfDir) {
-		fs.rmSync(dstDir, { recursive: true, force: true });
-	}
-	ensureDir(dstDir);
-	if (preserved.size > 0) {
-		for (const [name, buf] of preserved.entries()) {
-			try {
-				fs.writeFileSync(path.join(dstDir, name), buf);
-			} catch {
-				// ignore
-			}
-		}
-	}
-}
-
-function copyPackagedFiles(repoRoot, outDir, options = {}) {
-	replaceDir(outDir, options);
+function copyPackagedFiles(repoRoot, outDir, { inPlace = false } = {}) {
+	if (!inPlace) fs.rmSync(outDir, { recursive: true, force: true });
+	ensureDir(outDir);
 
 	const copiedFiles = [];
 	const maybeCopy = (rel) => {
@@ -180,7 +142,7 @@ function copyPackagedFiles(repoRoot, outDir, options = {}) {
 			copiedFiles.push(`images/${rel}`);
 			imagesCopied++;
 		}
-		if (imagesCopied === 0) {
+		if (imagesCopied === 0 && !inPlace) {
 			try {
 				fs.rmSync(imagesDstDir, { recursive: true, force: true });
 			} catch {
@@ -232,7 +194,8 @@ function main() {
 			deployedDirs = [];
 			for (const pluginsDir of pluginsDirs) {
 				const dir = path.join(pluginsDir, pluginName);
-				const deployed = copyPackagedFiles(repoRoot, dir, { preserve: ["data.json"] });
+				// A vault plugin directory may contain both data.json and epochgram-*.json.
+				const deployed = copyPackagedFiles(repoRoot, dir, { inPlace: true });
 				const files = deployed.copiedFiles;
 				touchHotReloadFile(dir);
 				deployedDirs.push({ dir, files });

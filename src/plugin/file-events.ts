@@ -121,7 +121,7 @@ function scheduleDeferredEditPersist(plugin: EpochPlugin): void {
 	}
 }
 
-async function flushDeferredEditPersist(plugin: EpochPlugin): Promise<void> {
+export async function flushDeferredEditPersist(plugin: EpochPlugin): Promise<void> {
 	const pluginState = state(plugin);
 	try {
 		if (pluginState.__epochDeferredEditPersistPending !== true) return;
@@ -504,6 +504,8 @@ export const fileEventMethods: FileEventMethods = {
 				return;
 			}
 
+			if (this.isPluginDataFile(file.path)) return;
+
 			// During initial index load, Obsidian can emit many file events on large vaults.
 			// Avoid queuing heavy work until the index is ready. Startup-created notes that are
 			// opened will still be handled via the workspace file-open safeguard.
@@ -568,6 +570,7 @@ export const fileEventMethods: FileEventMethods = {
 			}
 			await this.ensureIndexLoaded();
 			await this.waitForExcludedSync();
+			if (this.isPluginDataFile(file.path)) return;
 			this.indexer.removeFile(file.path);
 			await this.persist({ skipEnsure: true });
 			try {

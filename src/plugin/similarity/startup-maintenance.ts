@@ -63,6 +63,7 @@ function scheduleHugeVaultSimilarityBackfill(plugin: EpochPlugin, delayMs: numbe
 
 async function runHugeVaultSimilarityBackfillTick(plugin: EpochPlugin): Promise<void> {
 	const runtime = plugin as unknown as SimilarityRuntime;
+	const indexer = plugin.indexer;
 	try {
 		if (runtime.__epochHugeSimilarityBackfillRunning) return;
 		runtime.__epochHugeSimilarityBackfillRunning = true;
@@ -136,6 +137,7 @@ async function runHugeVaultSimilarityBackfillTick(plugin: EpochPlugin): Promise<
 
 		let scanned = 0;
 		for (; nextIndex < files.length && scanned < SCAN_PER_TICK; nextIndex++) {
+			if (plugin.indexer !== indexer) return;
 			scanned++;
 			const f = files[nextIndex];
 			const p = String(f.path ?? "").trim();
@@ -192,6 +194,7 @@ async function runHugeVaultSimilarityBackfillTick(plugin: EpochPlugin): Promise<
 			}
 		}
 
+		if (plugin.indexer !== indexer) return;
 		runtime.__epochHugeSimilarityBackfillIndex = nextIndex;
 		if (nextIndex >= files.length) {
 			runtime.__epochHugeSimilarityBackfillFiles = null;
@@ -203,13 +206,27 @@ async function runHugeVaultSimilarityBackfillTick(plugin: EpochPlugin): Promise<
 		scheduleHugeVaultSimilarityBackfill(plugin, isTestEnv ? 0 : Platform.isMobile ? 2000 : 250);
 	} finally {
 		try {
-			runtime.__epochHugeSimilarityBackfillRunning = false;
+			if (plugin.indexer === indexer) runtime.__epochHugeSimilarityBackfillRunning = false;
 		} catch { void 0; }
 	}
 }
 
+export async function restartSimilarityStartupMaintenance(plugin: EpochPlugin): Promise<void> {
+	const runtime = plugin as unknown as SimilarityRuntime;
+	const timer = runtime.__epochHugeSimilarityBackfillTimer;
+	if (timer != null) window.clearTimeout(timer);
+	runtime.__epochHugeSimilarityBackfillTimer = null;
+	runtime.__epochHugeSimilarityBackfillRunning = false;
+	runtime.__epochHugeSimilarityBackfillFiles = null;
+	runtime.__epochHugeSimilarityBackfillIndex = 0;
+	runtime.__epochHugeVectorsQueuedAll = false;
+	runtime.__epochDidSimilarityStartupMaintenance = false;
+	await runSimilarityStartupMaintenance(plugin);
+}
+
 export async function runSimilarityStartupMaintenance(plugin: EpochPlugin): Promise<void> {
 	const runtime = plugin as unknown as SimilarityRuntime;
+	const indexer = plugin.indexer;
 	try {
 		if (runtime.__epochDidSimilarityStartupMaintenance === true) return;
 	} catch { void 0; }
@@ -228,6 +245,7 @@ export async function runSimilarityStartupMaintenance(plugin: EpochPlugin): Prom
 	// In tests, do not delay.
 	const isTestEnv = isVitestEnv();
 	await sleep(isTestEnv ? 0 : Platform.isMobile ? 30000 : 15000);
+	if (plugin.indexer !== indexer) return;
 
 	const vectorsEnabled = embeddingsSimilarityEnabled(plugin);
 	const topicsEnabled = isTopicSimilarityEnabled(plugin);
@@ -264,6 +282,7 @@ export async function runSimilarityStartupMaintenance(plugin: EpochPlugin): Prom
 			}
 
 			for (let i = 0; i < files.length; i++) {
+				if (plugin.indexer !== indexer) return;
 				const f = files[i];
 				const p = String(f.path ?? "").trim();
 				if (!p) continue;
@@ -279,6 +298,7 @@ export async function runSimilarityStartupMaintenance(plugin: EpochPlugin): Prom
 				}
 			}
 			try {
+				if (plugin.indexer !== indexer) return;
 				runtime.__epochHugeVectorsQueuedAll = true;
 			} catch {
 				// ignore

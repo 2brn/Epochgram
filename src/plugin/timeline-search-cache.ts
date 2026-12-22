@@ -125,6 +125,7 @@ function normalizeCachePayloadString(raw: string): string {
 }
 
 function getCachePath(plugin: EpochPlugin): string {
+	if (plugin.timelineSearchFilePath) return plugin.timelineSearchFilePath
 	const dir = String(plugin.app.vault.configDir || '').replace(/\\/g, '/').replace(/\/+$/g, '')
 	if (!dir) return CACHE_FILENAME
 	return `${dir}/${CACHE_FILENAME}`
@@ -134,12 +135,13 @@ export async function loadTimelineSearchCache(plugin: EpochPlugin): Promise<bool
 	try {
 		const runtime = getRuntime(plugin)
 		const adapter = plugin.app.vault.adapter
+		const index = plugin.timelineSearchIndex
 		const tryLoad = async (p: string): Promise<boolean> => {
 			if (!p) return false
 			const exists = await adapter.exists(p)
 			if (!exists) return false
 			const raw = await adapter.read(p)
-			if (!raw) return false
+			if (!raw || plugin.timelineSearchIndex !== index) return false
 			const parsed = parseJsonBestEffort<unknown>(raw, 64)
 			if (!parsed.value) return false
 			let payload: unknown = parsed.value
@@ -150,7 +152,7 @@ export async function loadTimelineSearchCache(plugin: EpochPlugin): Promise<bool
 					// ignore
 				}
 			}
-			const ok = plugin.timelineSearchIndex.loadSerialized(payload)
+			const ok = index.loadSerialized(payload)
 			if (!ok) {
 				// If the cache is structurally incompatible/corrupted, delete it so the next rebuild
 				// can persist a clean cache instead of failing to hydrate every startup.
@@ -160,6 +162,7 @@ export async function loadTimelineSearchCache(plugin: EpochPlugin): Promise<bool
 					// ignore
 				}
 			}
+			if (plugin.timelineSearchIndex !== index) return false
 			try {
 				const normalizedDisk = typeof raw === 'string' ? normalizeCachePayloadString(raw) : ''
 				runtime.__timelineSearchCacheDiskLoaded = true
@@ -180,16 +183,18 @@ export async function loadTimelineSearchCache(plugin: EpochPlugin): Promise<bool
 
 export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void> {
 	const runtime = getRuntime(plugin)
+	const index = plugin.timelineSearchIndex
+	const p = getCachePath(plugin)
 	const run = async () => {
 		try {
+			if (plugin.timelineSearchIndex !== index) return
 			try {
 				if (runtime.__timelineSearchCacheDirty !== true) return
 			} catch {
 				// ignore
 			}
 
-			const p = getCachePath(plugin)
-			const serialized = plugin.timelineSearchIndex.serialize()
+			const serialized = index.serialize()
 			if (!serialized) return
 			const payload = (() => {
 				let value: unknown = serialized
@@ -229,6 +234,7 @@ export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void
 						try {
 							if (await adapter.exists(p)) {
 								const rawDisk = await adapter.read(p)
+								if (plugin.timelineSearchIndex !== index) return
 								disk = typeof rawDisk === 'string' ? normalizeCachePayloadString(rawDisk) : ''
 								runtime.__timelineSearchCacheDiskPayload = disk
 							}
@@ -241,6 +247,7 @@ export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void
 				// ignore
 			}
 
+			if (plugin.timelineSearchIndex !== index) return
 			try {
 				if (typeof disk === 'string' && disk === payload) {
 					runtime.__timelineSearchCacheLastPayload = payload
@@ -252,6 +259,7 @@ export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void
 			}
 
 			await adapter.write(p, payload)
+			if (plugin.timelineSearchIndex !== index) return
 			try {
 				runtime.__timelineSearchCacheLastPayload = payload
 				runtime.__timelineSearchCacheDiskPayload = payload
@@ -338,33 +346,34 @@ export function markTimelineSearchIndexDirty(plugin: EpochPlugin): void {
 	bumpTimelineSearchIndexVersion(plugin)
 }
 
+export function resetTimelineSearchCacheState(plugin: EpochPlugin): void {
+	const runtime = getRuntime(plugin)
+	const timer = runtime.__timelineSearchCacheSaveTimer
+	if (timer != null) window.clearTimeout(timer)
+	runtime.__timelineSearchCacheSaveTimer = null
+	runtime.__timelineSearchCacheDiskLoaded = false
+	runtime.__timelineSearchCacheDiskPayload = undefined
+	runtime.__timelineSearchCacheLastPayload = undefined
+	runtime.__timelineSearchCacheDirty = false
+	bumpTimelineSearchIndexVersion(plugin)
+}
+
 export async function deleteTimelineSearchCache(plugin: EpochPlugin): Promise<void> {
 	try {
 		const runtime = getRuntime(plugin)
-		try {
-			const t = runtime.__timelineSearchCacheSaveTimer
-			if (t != null) {
-				try {
-					window.clearTimeout(t)
-				} catch {
-					// ignore
-				}
-			}
-			runtime.__timelineSearchCacheSaveTimer = null
-		} catch {
-			// ignore
-		}
+		const p = getCachePath(plugin)
+		const index = plugin.timelineSearchIndex
+		resetTimelineSearchCacheState(plugin)
 		try {
 			const prior = runtime.__timelineSearchCacheWritePromise
 			if (prior && typeof prior.then === 'function') {
 				await prior.catch(() => {})
 			}
-			runtime.__timelineSearchCacheWritePromise = null
+			if (plugin.timelineSearchIndex === index) runtime.__timelineSearchCacheWritePromise = null
 		} catch {
 			// ignore
 		}
 		const adapter = plugin.app.vault.adapter
-		const p = getCachePath(plugin)
 		if (p) {
 			try {
 				const exists = await adapter.exists(p)

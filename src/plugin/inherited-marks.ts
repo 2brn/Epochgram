@@ -229,6 +229,7 @@ export const inheritedMarkMethods: InheritedMarkMethods = {
 
 	async recomputeInheritedMarksNow(this: EpochPlugin, _reason?: string): Promise<void> {
 		const runtime = this as unknown as InheritedRuntime;
+		const indexer = this.indexer;
 		try {
 			if (!this.hasProAccess?.()) {
 				this.clearInheritedMarksCache();
@@ -265,7 +266,8 @@ export const inheritedMarkMethods: InheritedMarkMethods = {
 				}
 			}
 
-			const indexerAny = this.indexer as unknown as SimilarityIndexerLike;
+			if (this.indexer !== indexer) return;
+			const indexerAny = indexer as unknown as SimilarityIndexerLike;
 			const index: Record<string, DateEntry[]> = indexerAny.index ?? {};
 			const visiblePaths: string[] = [];
 			try {

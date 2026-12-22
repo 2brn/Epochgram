@@ -26,6 +26,7 @@ export interface EpochSettings {
 	yamlDescriptionProperty: string;
 	filenameWordsCount: number;
 	summaryWordsCount: number;
+	useObsidianConfigFolder: boolean;
 	summarizeAI: boolean;
 	generateEpochs: boolean;
 	openAiBridgeOnStartup: boolean;
@@ -76,6 +77,7 @@ export const DEFAULT_SETTINGS: EpochSettings = {
 	yamlDescriptionProperty: "description",
 	filenameWordsCount: 2,
 	summaryWordsCount: 5,
+	useObsidianConfigFolder: true,
 	summarizeAI: false,
 	generateEpochs: false,
 	openAiBridgeOnStartup: false,

@@ -71,6 +71,7 @@ export async function readTermStore(plugin: EpochPlugin): Promise<TermClassifica
 	if (state.termSimilarityIndex && state.termSimilarityLoaded) {
 		return state.termSimilarityIndex;
 	}
+	const indexer = plugin.indexer;
 	const empty: TermClassificationStore = emptyTopicsStore(plugin);
 	try {
 		const p = getTopicsPath(plugin);
@@ -80,12 +81,14 @@ export async function readTermStore(plugin: EpochPlugin): Promise<TermClassifica
 			return empty;
 		}
 		const exists = await plugin.app.vault.adapter.exists(p);
+		if (plugin.indexer !== indexer) return empty;
 		if (!exists) {
 			state.termSimilarityIndex = empty;
 			state.termSimilarityLoaded = true;
 			return empty;
 		}
 		const raw = await plugin.app.vault.adapter.read(p);
+		if (plugin.indexer !== indexer) return empty;
 		const parsed = JSON.parse(raw || "{}") as ParsedTermStore;
 		const effectiveModel = normalizeStoreModel(plugin, parsed?.model);
 		const parsedFiles = parsed?.files;
@@ -99,8 +102,10 @@ export async function readTermStore(plugin: EpochPlugin): Promise<TermClassifica
 		state.termSimilarityLoaded = true;
 		return store;
 	} catch {
-		state.termSimilarityIndex = empty;
-		state.termSimilarityLoaded = true;
+		if (plugin.indexer === indexer) {
+			state.termSimilarityIndex = empty;
+			state.termSimilarityLoaded = true;
+		}
 		return empty;
 	}
 }

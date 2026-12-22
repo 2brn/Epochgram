@@ -409,4 +409,25 @@ export function renderIndexerSettings(containerEl: HTMLElement, plugin: EpochPlu
 		setSummaryLabel(def);
 		await plugin.onSettingsChanged("summaryWordsCount");
 	});
+
+	let configFolderToggle: ToggleComponent | null = null;
+	const configFolderSetting = new Setting(containerEl)
+		.setName("Use Obsidian config folder")
+		.setDesc("Allows Obsidian to sync Epochgram data files, which may lead to more merge conflicts.")
+		.addToggle((toggle) => {
+			configFolderToggle = toggle;
+			toggle
+				.setValue(plugin.settings.useObsidianConfigFolder)
+				.onChange(async (value) => {
+					plugin.settings.useObsidianConfigFolder = value;
+					await plugin.onSettingsChanged("useObsidianConfigFolder");
+				});
+		});
+	registerInfoResetGesture(configFolderSetting, async () => {
+		const def = DEFAULT_SETTINGS.useObsidianConfigFolder;
+		configFolderToggle?.setValue(def);
+		if (plugin.settings.useObsidianConfigFolder === def) return;
+		plugin.settings.useObsidianConfigFolder = def;
+		await plugin.onSettingsChanged("useObsidianConfigFolder");
+	});
 }

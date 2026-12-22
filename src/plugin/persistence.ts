@@ -44,6 +44,7 @@ export interface PersistenceMethods {
 	savePluginData(serializedIndex?: SerializedEpochIndex): Promise<void>;
 	saveCurrentIndexToDisk(serialized?: SerializedEpochIndex): Promise<void>;
 	writeIndexToDisk(serialized: SerializedEpochIndex): Promise<void>;
+	waitForIndexWrites(): Promise<void>;
 	ensurePluginDir(): Promise<void>;
 	computeDataSignature(data: unknown): string | null;
 	statIndexFile(): Promise<{ mtime?: number; size?: number } | null>;
@@ -69,11 +70,16 @@ type IndexerLoader = {
 	toJSON?: () => SerializedEpochIndex;
 };
 
-async function writeIndexToDiskNow(plugin: EpochPlugin, serialized: SerializedEpochIndex): Promise<void> {
+async function writeIndexToDiskNow(
+	plugin: EpochPlugin,
+	serialized: SerializedEpochIndex,
+	path: string,
+	indexer: EpochPlugin["indexer"]
+): Promise<void> {
 	await plugin.ensurePluginDir();
 	const adapter = plugin.app.vault.adapter;
 	try {
-		const root = plugin.indexFilePath.split("/").slice(0, -1).join("/");
+		const root = path.split("/").slice(0, -1).join("/");
 		if (root) await adapter.mkdir(root);
 	} catch {
 		// Best-effort; adapter.mkdir may fail if the directory already exists.
@@ -99,14 +105,14 @@ async function writeIndexToDiskNow(plugin: EpochPlugin, serialized: SerializedEp
 
 	let writeNeeded = true;
 	try {
-		const exists = await adapter.exists(plugin.indexFilePath);
+		const exists = await adapter.exists(path);
 		if (exists) {
 			// Read twice: an incoming Sync replacement that lands while the first
 			// copy is being reconciled is observed by the final read immediately
 			// before write. There is intentionally no await between that final read
 			// and adapter.write below.
 			for (let attempt = 0; attempt < 2; attempt++) {
-				const current = await adapter.read(plugin.indexFilePath);
+				const current = await adapter.read(path);
 				mergeCurrentDiskIndex(current);
 				if (current === payload) {
 					writeNeeded = false;
@@ -120,16 +126,17 @@ async function writeIndexToDiskNow(plugin: EpochPlugin, serialized: SerializedEp
 	}
 
 	if (writeNeeded) {
-		await adapter.write(plugin.indexFilePath, payload);
+		await adapter.write(path, payload);
 	}
 
+	if (plugin.indexer !== indexer) return;
 	if (shouldLoadMergedIndex) {
-		const indexer = plugin.indexer as unknown as IndexerLoader;
+		const liveIndexer = indexer as unknown as IndexerLoader;
 		try {
-			const livePayload = typeof indexer.toJSON === "function"
-				? JSON.stringify(normalizeSerializedEpochIndexForDisk(indexer.toJSON()))
+			const livePayload = typeof liveIndexer.toJSON === "function"
+				? JSON.stringify(normalizeSerializedEpochIndexForDisk(liveIndexer.toJSON()))
 				: localPayload;
-			if (livePayload === localPayload) await indexer.load?.(next);
+			if (livePayload === localPayload) await liveIndexer.load?.(next);
 		} catch {
 			// The disk write is still valid if the live index changed concurrently.
 		}
@@ -204,12 +211,14 @@ export const persistenceMethods: PersistenceMethods = {
 		if (!options.skipEnsure) {
 			await this.ensureIndexLoaded();
 		}
+		if (this.storageIndexLoading) return;
+		const indexer = this.indexer;
 		await this.savePluginData();
-		// saveData() yields; capture only after it completes so an external Sync
-		// reload cannot be overwritten by a snapshot taken before that reload.
-		const diskIndex = normalizeSerializedEpochIndexForDisk(this.indexer.toJSON());
+		// Within a folder, snapshot after saveData() yields to any Sync reload.
+		if (this.indexer !== indexer) return;
+		const diskIndex = normalizeSerializedEpochIndexForDisk(indexer.toJSON());
 		await this.saveCurrentIndexToDisk(diskIndex);
-		await saveEpochSummariesToDisk(this);
+		if (this.indexer === indexer) await saveEpochSummariesToDisk(this);
 	},
 
 	async savePluginData(this: EpochPlugin, serializedIndex?: SerializedEpochIndex): Promise<void> {
@@ -246,18 +255,25 @@ export const persistenceMethods: PersistenceMethods = {
 
 	async writeIndexToDisk(this: EpochPlugin, serialized: SerializedEpochIndex): Promise<void> {
 		const state = this as EpochPlugin & PersistencePluginState;
+		const path = this.indexFilePath;
+		const indexer = this.indexer;
 		const previous = state.__epochIndexWriteQueue ?? Promise.resolve();
 		const run = previous
 			.catch(() => {
 				// A failed earlier write must not block later persistence.
 			})
-			.then(() => writeIndexToDiskNow(this, serialized));
+			.then(() => writeIndexToDiskNow(this, serialized, path, indexer));
 		state.__epochIndexWriteQueue = run;
 		try {
 			await run;
 		} finally {
 			if (state.__epochIndexWriteQueue === run) state.__epochIndexWriteQueue = null;
 		}
+	},
+
+	async waitForIndexWrites(this: EpochPlugin): Promise<void> {
+		const state = this as EpochPlugin & PersistencePluginState;
+		await state.__epochIndexWriteQueue?.catch(() => undefined);
 	},
 
 	async ensurePluginDir(this: EpochPlugin): Promise<void> {
@@ -283,9 +299,10 @@ export const persistenceMethods: PersistenceMethods = {
 
 	async statIndexFile(this: EpochPlugin): Promise<{ mtime?: number; size?: number } | null> {
 		try {
-			const exists = await this.app.vault.adapter.exists(this.indexFilePath);
+			const path = this.indexFilePath;
+			const exists = await this.app.vault.adapter.exists(path);
 			if (!exists) return null;
-			return await this.app.vault.adapter.stat(this.indexFilePath);
+			return await this.app.vault.adapter.stat(path);
 		} catch (error) {
 			void error;
 			return null;
@@ -293,8 +310,9 @@ export const persistenceMethods: PersistenceMethods = {
 	},
 
 	async updateIndexFileStat(this: EpochPlugin): Promise<void> {
+		const indexer = this.indexer;
 		const stat = await this.statIndexFile();
-		this.indexFileStat = this.normalizeStat(stat);
+		if (this.indexer === indexer) this.indexFileStat = this.normalizeStat(stat);
 	},
 
 	async statDataFile(this: EpochPlugin): Promise<{ mtime?: number; size?: number } | null> {

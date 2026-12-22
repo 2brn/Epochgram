@@ -138,7 +138,9 @@ export async function processFileInternal(
 	})();
 	const isText = isLikelyTextFileExtension(file.extension) && !isEpochgramExportHtml;
 
+	const indexer = s.plugin.indexer;
 	const rawContent = isText ? await s.readFileContent(file, options.reason) : "";
+	if (s.plugin.indexer !== indexer) return;
 	// Reading yields to Sync/polling. Resolve the previous state afterwards so a
 	// just-reloaded reviewed index cannot be overwritten by a stale Draft copy.
 	const previousData = options.previous ?? s.files[file.path] ?? createEmptyFileIndex();

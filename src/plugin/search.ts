@@ -110,8 +110,9 @@ export const searchMethods: SearchMethods = {
 			// ignore
 		}
 
+		const searchIndex = this.timelineSearchIndex
 		try {
-			this.timelineSearchIndex?.clear?.()
+			searchIndex?.clear?.()
 		} catch {
 			// ignore
 		}
@@ -145,6 +146,7 @@ export const searchMethods: SearchMethods = {
 			let scanned = 0
 			const total = paths.length
 			for (const path of paths) {
+				if (this.timelineSearchIndex !== searchIndex) return
 				scanned++
 				if (Platform.isDesktop) {
 					try {
@@ -247,7 +249,7 @@ export const searchMethods: SearchMethods = {
 			}
 
 			try {
-				this.timelineSearchIndex.upsert({
+				searchIndex.upsert({
 					id: p,
 					kind: 'file',
 					path: p,
@@ -261,6 +263,7 @@ export const searchMethods: SearchMethods = {
 			}
 		}
 
+		if (this.timelineSearchIndex !== searchIndex) return
 		try {
 			markTimelineSearchIndexDirty(this)
 		} catch {

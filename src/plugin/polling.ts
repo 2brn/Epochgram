@@ -83,6 +83,7 @@ export const pollingMethods: PollingMethods = {
 		if (this.indexLoadPromise) return;
 		if (!this.indexReady) return;
 		this.indexPollInFlight = true;
+		const indexer = this.indexer;
 		try {
 			this.refreshExcludedMatchers();
 			await this.waitForExcludedSync();
@@ -195,6 +196,7 @@ export const pollingMethods: PollingMethods = {
 				}
 			}
 
+			if (this.indexer !== indexer) return;
 			const shouldCheckPluginData =
 				indexChanged ||
 				dataChanged ||
@@ -205,6 +207,7 @@ export const pollingMethods: PollingMethods = {
 				await this.reloadIndexFromDisk();
 			}
 
+			if (this.indexer !== indexer) return;
 			if (vectorsChanged) {
 				try {
 					await runtime.reloadVectorsFromDisk?.();
@@ -224,6 +227,7 @@ export const pollingMethods: PollingMethods = {
 			if (epochSummariesChanged) {
 				try {
 					const loaded = await loadEpochSummariesFromDisk(this);
+					if (this.indexer !== indexer) return;
 					applyEpochEntriesByDate(this, loaded.epochsByDate);
 					applyAiSummaries(this, loaded.aiSummaries);
 					this.refreshEpochViews();
@@ -232,15 +236,16 @@ export const pollingMethods: PollingMethods = {
 				}
 			}
 
-			if (shouldCheckPluginData) {
-				await this.reloadIndexFromPluginData();
-			}
-
+			if (this.indexer !== indexer) return;
 			this.indexFileStat = normalizedIndexStat;
 			this.dataFileStat = this.normalizeStat(dataStat);
 			runtime.vectorsFileStat = normalizedVectorsStat;
 			runtime.termSimilarityFileStat = normalizedTermStat;
 			runtime.epochSummariesFileStat = normalizedEpochSummariesStat;
+
+			if (shouldCheckPluginData) {
+				await this.reloadIndexFromPluginData();
+			}
 		} catch (error) {
 			void error;
 		} finally {
@@ -250,8 +255,10 @@ export const pollingMethods: PollingMethods = {
 
 	async reloadIndexFromDisk(this: EpochPlugin): Promise<void> {
 		const runtime = this as unknown as PollingRuntime;
+		const indexer = this.indexer;
 		try {
 			const diskIndex = await this.loadIndexFromDisk();
+			if (this.indexer !== indexer) return;
 			if (!diskIndex) {
 				await this.updateIndexFileStat();
 				return;
@@ -260,13 +267,15 @@ export const pollingMethods: PollingMethods = {
 			try {
 				// Keep review mutations made against the same file content when Sync
 				// delivers an older full-index snapshot from another device.
-				mergeReviewStatesForSync(sanitized, this.indexer.toJSON());
+				mergeReviewStatesForSync(sanitized, indexer.toJSON());
 			} catch {
 				// A malformed legacy entry must not block the external reload.
 			}
-			await this.indexer.load(sanitized);
+			await indexer.load(sanitized);
+			if (this.indexer !== indexer) return;
 			try {
 				const loaded = await loadEpochSummariesFromDisk(this);
+				if (this.indexer !== indexer) return;
 				applyEpochEntriesByDate(this, loaded.epochsByDate);
 				applyAiSummaries(this, loaded.aiSummaries);
 			} catch {
@@ -311,8 +320,11 @@ export const pollingMethods: PollingMethods = {
 				);
 				const previousTrackChanges = isTrackChangesEffective(this);
 				if (!this.areSettingsEqual(this.settings, nextSettings)) {
+					const folderChanged = (this.settings.useObsidianConfigFolder === false) !==
+						(nextSettings.useObsidianConfigFolder === false);
 					this.settings = nextSettings;
 					settingsChanged = true;
+					if (folderChanged) await this.applyEpochgramStorageSetting();
 				}
 				if (previousTrackChanges !== isTrackChangesEffective(this)) {
 					this.registerFileEvents();
