@@ -510,7 +510,7 @@ recur: every day # create recurring records (same repeat:)
 
 <p align="center"><img src="images/settings.gif" height="360" alt="Settings"></p>
 
-**⛭ Use Obsidian config folder** → on by default, stores `epochgram-*.json` in the vault config folder (usually `.obsidian/`) so Obsidian Sync can include them, which may lead to more merge conflicts. Turn it off to keep those files in `.obsidian/plugins/epochgram/` beside `data.json` instead. Switching folders doesn't move or copy any files.
+**⛭ Use Obsidian config folder** → on by default, stores `epochgram-*.json` in the vault config folder (usually `.obsidian/`) so Obsidian Sync can include them, which may lead to more merge conflicts. Turn it off to keep those files in `.obsidian/plugins/epochgram/` beside `data.json` instead.
 
 | File | Description |
 | --- | --- |
@@ -521,7 +521,7 @@ recur: every day # create recurring records (same repeat:)
 | `epochgram-topics.json` | Topic similarity store. |
 | `plugins/epochgram/data.json` | Settings and view state. |
 
-For Epochgram data files in the vault config folder, enable **⛭ Sync → Vault configuration sync → Other file types**. The checkbox itself is saved with the other settings in `data.json` regardless of where the data files are stored. License data is stored separately in `localStorage` and is not synced through the vault config.
+If Obsidian Sync is enabled, this data should synchronize between devices as long as **⛭ Sync → Vault configuration sync → Other file types** is turned on. License data is stored separately in `localStorage` and is not synced through the vault config.
 
 > [!TIP]
 > **Double-Click** a setting name/description → reset it to default.
