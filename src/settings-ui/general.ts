@@ -413,7 +413,7 @@ export function renderIndexerSettings(containerEl: HTMLElement, plugin: EpochPlu
 	let configFolderToggle: ToggleComponent | null = null;
 	const configFolderSetting = new Setting(containerEl)
 		.setName("Use Obsidian config folder")
-		.setDesc("Allows Obsidian to sync Epochgram data files, which may lead to more merge conflicts.")
+		.setDesc("Allows Obsidian to sync Epochgram data files, may lead to more merge conflicts.")
 		.addToggle((toggle) => {
 			configFolderToggle = toggle;
 			toggle
