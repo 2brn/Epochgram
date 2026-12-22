@@ -71,7 +71,6 @@ type LifecycleRuntime = EpochPlugin & {
 	__epochEnsuredViewOnStartup?: boolean;
 	__epochAutoOpenedOnStartup?: boolean;
 	__epochAiBridgeStartupPromise?: Promise<void> | null;
-	__epochHadSavedSettingsAtStartup?: boolean;
 	maybeOpenAiBridgeOnStartup?: () => Promise<void>;
 	refreshCalendarSyncSchedule?: () => void;
 	maybeRunCalendarSyncOnStartup?: () => Promise<void>;
@@ -123,7 +122,6 @@ export const lifecycleMethods: LifecycleMethods = {
 		const saved = (await this.loadData()) as PersistedPluginData | null;
 		this.lastDataSignature = this.computeDataSignature(saved);
 		const hadSavedSettings = !!saved?.settings;
-		runtime.__epochHadSavedSettingsAtStartup = hadSavedSettings;
 		this.settings = Object.assign(
 			{},
 			DEFAULT_SETTINGS,
@@ -826,7 +824,7 @@ export const lifecycleMethods: LifecycleMethods = {
 
 						void (async () => {
 							try {
-								await maybeOpenWhatsNewOnStartup(this, runtime.__epochHadSavedSettingsAtStartup === true);
+								await maybeOpenWhatsNewOnStartup(this);
 							} catch {
 								// ignore
 							}

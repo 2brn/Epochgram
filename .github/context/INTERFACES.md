@@ -9,8 +9,7 @@
   - Desktop and mobile: it may auto-open Epochgram after layout is ready when `settings.openEpochViewOnStartup !== false`.
   - Desktop and mobile: it may also auto-open a dedicated What's New view tab (`epochgram-whats-new`) when a new eligible embedded page exists and `settings.whatsNewOptOut !== true`.
     - Content is rendered from bundled markdown embedded in `main.js`.
-    - Existing users see at most one auto-open per matching plugin version page.
-    - Fresh installs (no saved settings) get the latest available page once.
+    - See [Startup Flow](ARCHITECTURE.md#startup-flow-verified) for page eligibility and display history.
   - If AI bridge auto-start is enabled, the bridge startup flow runs before the timeline auto-open flow so an existing bridge leaf can be re-activated first.
   - When `summarizeAI` (Auto summarize) or `generateEpochs` is switched on in settings, the local AI bridge HTTP server starts immediately on desktop instead of waiting for the first queued AI job.
   - Opening Epochgram always targets the right/sidebar leaf and falls back to a tab leaf only when a right leaf is unavailable.

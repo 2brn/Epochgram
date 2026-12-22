@@ -8,7 +8,6 @@ type WhatsNewRuntime = EpochPlugin & {
 };
 
 type ShouldShowOptions = {
-	hadSavedSettings: boolean;
 	currentVersion: string;
 	shownVersions: string[];
 	optOut: boolean;
@@ -138,20 +137,15 @@ export function getAvailableWhatsNewVersions(): string[] {
 export function resolveWhatsNewVersionToShow(options: ShouldShowOptions): string | null {
 	if (options.optOut) return null;
 	if (!options.availableVersions.length) return null;
+	const [currentMajor, currentMinor] = toVersionParts(options.currentVersion);
 	const sorted = [...options.availableVersions].sort((a, b) => compareVersions(b, a));
 	const normalizedShown = options.shownVersions.map((v) => String(v || "").trim()).filter(Boolean);
 	const shown = new Set(normalizedShown);
 	const newestShown = normalizedShown.sort((a, b) => compareVersions(b, a))[0] ?? "";
-	if (options.hadSavedSettings) {
-		for (const version of sorted) {
-			if (compareVersions(version, options.currentVersion) > 0) continue;
-			if (shown.has(version)) continue;
-			if (newestShown && compareVersions(version, newestShown) <= 0) continue;
-			return version;
-		}
-		return null;
-	}
 	for (const version of sorted) {
+		const [major, minor] = toVersionParts(version);
+		if (major !== currentMajor || minor !== currentMinor) continue;
+		if (compareVersions(version, options.currentVersion) > 0) continue;
 		if (shown.has(version)) continue;
 		if (newestShown && compareVersions(version, newestShown) <= 0) continue;
 		return version;
@@ -159,14 +153,13 @@ export function resolveWhatsNewVersionToShow(options: ShouldShowOptions): string
 	return null;
 }
 
-export async function maybeOpenWhatsNewOnStartup(plugin: EpochPlugin, hadSavedSettings: boolean): Promise<void> {
+export async function maybeOpenWhatsNewOnStartup(plugin: EpochPlugin): Promise<void> {
 	const runtime = plugin as WhatsNewRuntime;
 	if (runtime.__epochWhatsNewStartupDone) return;
 	runtime.__epochWhatsNewStartupDone = true;
 
 	const versions = getAvailableWhatsNewVersions();
 	const versionToShow = resolveWhatsNewVersionToShow({
-		hadSavedSettings,
 		currentVersion: String(plugin.manifest?.version || ""),
 		shownVersions: getShownVersions(plugin),
 		optOut: isOptOut(plugin),
