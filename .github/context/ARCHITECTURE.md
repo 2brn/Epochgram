@@ -17,13 +17,15 @@
   - Stores device-bound Pro activation state in local storage per vault/device (not in synced plugin data).
   - Local activation state now consists of `installId`, `devicePublicKey`, a signed activation certificate envelope, a locally-verified witness, a monotonic `activationGenerationFloor`, and activation timestamps/status fields.
   - Writes the serialized index JSON to `epochgram-index.json` (normalized for disk; excludes epoch entries and AI summary fields via `indexer/disk-serialization.ts:normalizeSerializedEpochIndexForDisk`). Disk normalization also sorts key order (e.g., `files` and nested `trackedDates`) so serialization is deterministic across restarts (reduces no-op rewrites, especially on Android/mobile).
-  - Serializes index writes, reconciles review-state mutations against a synced on-disk copy, and re-reads immediately before writing so a stale full-index snapshot cannot demote reviewed records.
+  - Serializes index writes and encodes live index snapshots in short work slices. Large review-state reconciliations run in a local worker when available. The writer retries if the local snapshot changes while saving and rechecks the disk bytes after reconciliation, so neither older local state nor a stale synced copy can demote reviewed records.
   - Skips rewriting `epochgram-index.json` when the reconciled on-disk contents already match the new serialized payload (prevents mtime-only changes).
   - Writes `epochgram-summaries.json` for epochs + AI summaries.
   - Tracks file stats (and, on mobile, content hashes) for change/no-op detection to avoid unnecessary index rewrites.
 - Indexing: `plugin/indexing.ts` + `indexer/*`
   - Coordinates (re)build and refresh flows (with progress notices).
+  - Vault-wide scans yield to the renderer between work slices, batch per-file timeline entries into one update, and publish file data and timeline entries together after the scan. This leaves the previous timeline available while the scan runs. Edits are queued for resync; pending edit-driven saves and refreshes wait for the index operation to finish.
   - Silent refreshes still run the full index operation; they only suppress notices.
+  - Timeline-created notes give the new editor a paint opportunity before create-event indexing runs.
   - `Indexer` owns per-file derived data and produces serialized index output. Review-state mutations carry timestamps so matching records can be reconciled across devices; Markdown body hashes distinguish frontmatter-only Sync edits from real body edits.
   - After successful rebuild/refresh, Epochgram saves a MiniSearch cache so full-text timeline search can be restored quickly on next startup.
 
@@ -36,7 +38,7 @@
   - Starts `initializeIndex()`; if missing/fails, rebuilds index.
   - Registers vault/workspace file event handlers immediately (even while the index is still loading) to avoid missing startup-created notes.
   - Indexing events include a metadata-cache `changed` safeguard for the *active file* to catch Properties/frontmatter edits that may not emit vault-level `modify` events.
-    - When this safeguard fires, Epochgram also forces a semantic-related refresh so link graph updates (e.g. new embeds) can update related-highlights even if the indexed snapshot did not change.
+    - The safeguard coalesces the semantic-related refresh with indexing so link graph updates (e.g. new embeds) can update related highlights even if the indexed snapshot did not change, without redrawing separately for each metadata event.
   - Once ready, refreshes views.
   - When Epochgram is opened on startup, it may run a short-lived refocus loop to snap the currently-open file to the focus anchor; these refocus attempts suppress hover/highlight so startup doesn’t repeatedly retrigger hover animations.
   - When Epochgram is opened on startup, it may run a short-lived refocus loop to snap the currently-open file to the focus anchor; these refocus attempts suppress hover/highlight so startup doesn’t repeatedly retrigger hover animations. The loop cancels as soon as the user interacts with the timeline (click/pan/zoom/scroll-nav) to avoid “snap back” fights.
@@ -102,15 +104,17 @@
       - Each record stores summary text + input hash, plus a required visibility marker `v` (`0|1`) that controls whether that AI summary is allowed to display in the timeline/UI.
   - Epoch entries are identified by `file` starting with `epoch://` (not by `source`).
   - When loading `epochgram-summaries.json`, Epochgram only accepts epoch entries whose `file` starts with `epoch://` and whose `epochBucket` is a supported bucket (no bucket inference from the path).
-  - After index rebuild/refresh, Epochgram reapplies saved `aiSummaries` from `epochgram-summaries.json` to the fresh in-memory index before refreshing views, so settings-driven index refreshes keep previously generated AI summaries visible.
+  - After index rebuild/refresh, Epochgram reapplies saved `aiSummaries` from `epochgram-summaries.json` to the fresh in-memory index before refreshing views. Only notes matched by saved summaries need their timeline entries recomputed.
 
 MiniSearch cache (Verified)
 - Timeline search uses an in-memory MiniSearch index.
-- After a successful index rebuild/refresh (or other MiniSearch mutations), Epochgram may write `${configDir}/epochgram-search.json` when the cache is dirty.
+- After a successful index rebuild/refresh (or other MiniSearch mutations), Epochgram may write `${configDir}/epochgram-search.json` when the cache is dirty. Encoding the existing MiniSearch snapshot format yields between chunks and abandons the snapshot if the search index changes before it finishes.
 - On startup, Epochgram attempts to load the cache; if missing/unreadable, it falls back to a lightweight hydration from already-loaded index state.
 - During normal operation, incremental indexing (create/modify/rename/delete) updates the MiniSearch index and bumps `__timelineSearchIndexVersion` so any active timeline search filter re-evaluates immediately.
 - During active note editing, normal user-note `modify` work is coalesced through a short deferred queue instead of reprocessing on every raw event; repeated `editor-change`, `vault.modify`, and active-file metadata-cache `changed` events for the same path collapse into one later `processFile` run.
-- Edit-driven index persistence is also deferred: after a successful deferred edit flush, Epochgram schedules a short delayed `persist()` rather than writing `data.json` / `epochgram-index.json` immediately on each keystroke.
+- Ordinary note edits, creates, deletes, renames, and newly opened notes update the in-memory index independently of disk writes and canvas redraws. Their automatic index snapshots, search-cache saves, and timeline refreshes are coalesced and wait until the editor has been quiet for at least 1.2 seconds. Ordinary index snapshots do not rewrite `data.json`.
+- Periodic index polling skips a check while the editor is receiving input. Explicit managed-file change events still trigger Sync checks.
+- When Obsidian quits or Epochgram switches storage folders, pending file maintenance and cache saves are flushed without waiting for the typing pause.
 - Tokenization note: the timeline search index intentionally drops most 1-character alphabetic tokens (keeps 1-character numeric tokens). Unquoted search queries apply the same rule so queries like `Rawdat A.` do not accidentally require an unindexable `A` token.
 
 ### Reset Flow (Verified)

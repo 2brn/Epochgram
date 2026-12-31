@@ -135,9 +135,8 @@ export function setActiveFile(
 		clearFocusedEpochRange(canvas);
 	}
 	const suppressFocusFlag = !!path && c.suppressNextFocusScroll === path;
-	const shouldResetScrollNav = path == null || hasIndexedEntryForPath(path);
 	if (c.activeFilePath !== path) {
-		if (!suppressFocusFlag && shouldResetScrollNav) {
+		if (!suppressFocusFlag && (path == null || hasIndexedEntryForPath(path))) {
 			c.scrollNavIndex = -1;
 			c.scrollNavFile = null;
 			c.pendingScrollNavHighlight = null;
@@ -166,7 +165,7 @@ export function setActiveFile(
 	if (promotedPendingEntry) {
 		c.requestHoverAnimation?.();
 	}
-	refreshSemanticRelatedForActiveFile(canvas, true);
+	refreshSemanticRelatedForActiveFile(canvas, true, suppressFocusFlag && !promotedPendingEntry);
 	if (path) {
 		const rootHovered = c.root.matches(":hover");
 		const pointerCapable = (() => {

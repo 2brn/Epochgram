@@ -1,4 +1,5 @@
 import type { EpochPlugin } from '../main'
+import { editorQuietDelay } from './editor-activity'
 
 type ParsedJsonResult<T = unknown> = {
 	value: T | null
@@ -66,57 +67,7 @@ function parseJsonBestEffort<T = unknown>(raw: unknown, maxPrefixLen = 64): Pars
 
 const CACHE_FILENAME = 'epochgram-search.json'
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return value && typeof value === 'object' ? (value as Record<string, unknown>) : null
-}
-
-function normalizeForStableJson(value: unknown, seen: WeakMap<object, unknown>): unknown {
-	if (value == null) return value
-	const t = typeof value
-	if (t === 'string' || t === 'number' || t === 'boolean') return value
-	if (t !== 'object') return null
-
-	const objectValue = value
-	if (seen.has(objectValue)) return seen.get(objectValue) ?? null
-
-	if (Array.isArray(value)) {
-		const arr: unknown[] = []
-		seen.set(value, arr)
-		for (const v of value) arr.push(normalizeForStableJson(v, seen))
-		return arr
-	}
-
-	const out: Record<string, unknown> = {}
-	seen.set(objectValue, out)
-	const record = asRecord(value)
-	if (!record) return out
-	const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-	for (const k of keys) {
-		out[k] = normalizeForStableJson(record[k], seen)
-	}
-	return out
-}
-
-function stableJsonStringify(value: unknown): string {
-	try {
-		const normalized = normalizeForStableJson(value, new WeakMap())
-		return JSON.stringify(normalized)
-	} catch {
-		try {
-			return JSON.stringify(value)
-		} catch {
-			return ''
-		}
-	}
-}
-
 function normalizeCachePayloadString(raw: string): string {
-	try {
-		const parsed = parseJsonBestEffort<unknown>(raw, 4096)
-		if (parsed.value != null) return stableJsonStringify(parsed.value)
-	} catch {
-		// ignore
-	}
 	try {
 		return String(raw ?? '').replace(/^\uFEFF/, '').trim()
 	} catch {
@@ -181,7 +132,7 @@ export async function loadTimelineSearchCache(plugin: EpochPlugin): Promise<bool
 	}
 }
 
-export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void> {
+export async function saveTimelineSearchCache(plugin: EpochPlugin, background = false): Promise<void> {
 	const runtime = getRuntime(plugin)
 	const index = plugin.timelineSearchIndex
 	const p = getCachePath(plugin)
@@ -194,21 +145,24 @@ export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void
 				// ignore
 			}
 
-			const serialized = index.serialize()
-			if (!serialized) return
-			const payload = (() => {
-				let value: unknown = serialized
-				if (typeof value === 'string') {
-					try {
-						const parsed = parseJsonBestEffort<unknown>(value, 4096)
-						if (parsed.value != null) value = parsed.value
-					} catch {
-						// ignore
-					}
+			if (background) {
+				if (plugin.indexLoadPromise || plugin.indexReady === false) return
+				const quietDelay = editorQuietDelay(plugin)
+				if (quietDelay > 0) {
+					scheduleTimelineSearchCacheSave(plugin, quietDelay)
+					return
 				}
-				return stableJsonStringify(value)
-			})()
-			if (!payload) return
+			}
+			const version = runtime.__timelineSearchIndexVersion
+			const isCurrent = () => plugin.timelineSearchIndex === index && runtime.__timelineSearchIndexVersion === version
+			let payload: string | null
+			if (typeof index.serializeCache === 'function') {
+				payload = await index.serializeCache(isCurrent)
+			} else {
+				const serialized = index.serialize()
+				payload = typeof serialized === 'string' ? normalizeCachePayloadString(serialized) : JSON.stringify(serialized)
+			}
+			if (!payload || !isCurrent()) return
 
 			try {
 				const last = String(runtime.__timelineSearchCacheLastPayload ?? '')
@@ -247,11 +201,11 @@ export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void
 				// ignore
 			}
 
-			if (plugin.timelineSearchIndex !== index) return
+			if (!isCurrent()) return
 			try {
 				if (typeof disk === 'string' && disk === payload) {
 					runtime.__timelineSearchCacheLastPayload = payload
-					runtime.__timelineSearchCacheDirty = false
+					if (runtime.__timelineSearchIndexVersion === version) runtime.__timelineSearchCacheDirty = false
 					return
 				}
 			} catch {
@@ -264,7 +218,7 @@ export async function saveTimelineSearchCache(plugin: EpochPlugin): Promise<void
 				runtime.__timelineSearchCacheLastPayload = payload
 				runtime.__timelineSearchCacheDiskPayload = payload
 				runtime.__timelineSearchCacheDiskLoaded = true
-				runtime.__timelineSearchCacheDirty = false
+				if (runtime.__timelineSearchIndexVersion === version) runtime.__timelineSearchCacheDirty = false
 			} catch {
 				// ignore
 			}
@@ -317,7 +271,7 @@ export function scheduleTimelineSearchCacheSave(plugin: EpochPlugin, delayMs = 1
 				// ignore
 			}
 			try {
-				void saveTimelineSearchCache(plugin)
+				void saveTimelineSearchCache(plugin, true)
 			} catch {
 				// ignore
 			}

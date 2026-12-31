@@ -75,6 +75,7 @@ type SemanticCanvasState = {
 	semanticRelatedLastBaseIndexedKey?: string | null;
 	semanticRelatedPaths?: Set<string> | null;
 	semanticRelatedScored?: SemanticScoredPath[] | null;
+	requestHoverAnimation?: () => void;
 	draw(): void;
 	isEpochsViewActive(): boolean;
 };
@@ -352,8 +353,12 @@ export function updateSemanticRelatedTermPaths(canvas: EpochCanvas): void {
 	}
 }
 
-export function refreshSemanticRelatedForActiveFile(canvas: EpochCanvas, force: boolean = false): void {
+export function refreshSemanticRelatedForActiveFile(canvas: EpochCanvas, force: boolean = false, deferDraw = false): void {
 	const c = state(canvas);
+	const redraw = () => {
+		if (deferDraw && c.requestHoverAnimation) c.requestHoverAnimation();
+		else c.draw();
+	};
 	const activePath = c.activeFilePath;
 	const anyPlugin = c?.plugin;
 	const similarityStoreRev = Number(anyPlugin?.similarityStoreRev ?? 0) || 0;
@@ -430,7 +435,7 @@ export function refreshSemanticRelatedForActiveFile(canvas: EpochCanvas, force: 
 					updatePathsWithClassifiedTerm(canvas, true);
 					c.semanticRelatedTermLastUpdatedAt = null;
 					updateSemanticRelatedTermPaths(canvas);
-					c.draw();
+					redraw();
 				})
 				.catch(() => {
 					// ignore
@@ -474,11 +479,8 @@ export function refreshSemanticRelatedForActiveFile(canvas: EpochCanvas, force: 
 		if (hadAny) {
 			c.semanticRelatedPaths = null;
 			c.semanticRelatedScored = null;
-			c.draw();
 		}
-		if (force) {
-			c.draw();
-		}
+		if (hadAny || force) redraw();
 		return;
 	}
 
@@ -522,7 +524,7 @@ export function refreshSemanticRelatedForActiveFile(canvas: EpochCanvas, force: 
 				const scored = Array.isArray(list) ? list.filter((x) => x && typeof x.path === "string") : null;
 				c.semanticRelatedScored = scored;
 				c.semanticRelatedPaths = scored ? new Set(scored.map((x) => x.path)) : null;
-				c.draw();
+				redraw();
 			})
 			.catch(() => {
 				// ignore
@@ -534,11 +536,11 @@ export function refreshSemanticRelatedForActiveFile(canvas: EpochCanvas, force: 
 				if (c.semanticRelatedBasePath !== path) return;
 				c.semanticRelatedPaths = set instanceof Set ? set : null;
 				c.semanticRelatedScored = null;
-				c.draw();
+				redraw();
 			})
 			.catch(() => {
 				// ignore
 			});
 	}
-	c.draw();
+	redraw();
 }

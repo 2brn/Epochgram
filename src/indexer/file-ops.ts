@@ -2,7 +2,7 @@ import type { EpochPlugin } from "../main";
 import { TFile } from "obsidian";
 import type { ProcessOptions } from "./indexer-class";
 import type { EpochIndex, FileIndexData } from "./types";
-import { removeEntriesForFile, sortIndex } from "./indexer-utils";
+import { removeEntriesForFile, sortIndex, type EntryBatch } from "./indexer-utils";
 import { resolveSummaryForFile } from "./summary-helpers";
 import { SUMMARY_ENTRY_SEPARATOR } from "../ui/epoch-canvas-constants";
 import { markTimelineSearchIndexDirty, scheduleTimelineSearchCacheSave } from "../plugin/timeline-search-cache";
@@ -81,7 +81,7 @@ function updateFileIndexPath(plugin: SummaryPluginLike, data: FileIndexDataLike,
 	}
 }
 
-export function removeFile(indexer: unknown, path: string): void {
+export function removeFile(indexer: unknown, path: string, entryBatch?: EntryBatch): void {
 	const s = state(indexer);
 	let timelineMutated = false;
 	try {
@@ -95,17 +95,14 @@ export function removeFile(indexer: unknown, path: string): void {
 		} catch {
 			// ignore
 		}
-		try {
-			scheduleTimelineSearchCacheSave(s.plugin);
-		} catch {
-			// ignore
-		}
+		if (!entryBatch) scheduleTimelineSearchCacheSave(s.plugin);
 	}
 
 	const previous = s.files[path];
 	const affectedDates = collectDates(previous);
 	delete s.files[path];
-	removeEntriesForFile(s.index, path);
+	if (entryBatch) entryBatch.set(path, []);
+	else removeEntriesForFile(s.index, path);
 	delete s.latestLines[path];
 
 	if (affectedDates.length > 0 && typeof s.plugin?.enqueueEpochsForDateKeys === "function") {

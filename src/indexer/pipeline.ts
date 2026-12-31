@@ -2,6 +2,7 @@ import type { TFile } from "obsidian";
 import type { EpochPlugin } from "../main";
 import type { ProcessOptions } from "./indexer";
 import type { DateSource, EpochIndex, FileDateEntry, FileIndexData } from "./types";
+import type { AggregatedEntryOptions } from "./update-aggregated-entries";
 
 export interface IndexerPipeline {
 	plugin: EpochPlugin;
@@ -24,7 +25,7 @@ export interface IndexerPipeline {
 	): { anchor: FileDateEntry | null; rangeEntries: FileDateEntry[] };
 	buildContentDates(file: TFile, lines: string[]): FileDateEntry[];
 	updateTrackedDates(file: TFile, data: FileIndexData, lines: string[]): void;
-	updateAggregatedEntries(filePath: string, options?: { skipSort?: boolean }): void;
+	updateAggregatedEntries(filePath: string, options?: AggregatedEntryOptions): void;
 
 	buildMergedDates(data: FileIndexData): FileDateEntry[];
 	today(): Date;

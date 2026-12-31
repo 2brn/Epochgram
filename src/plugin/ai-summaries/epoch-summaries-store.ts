@@ -139,11 +139,12 @@ export function applyEpochEntriesByDate(plugin: EpochPlugin, byDate: Record<stri
 	}
 }
 
-export function applyAiSummaries(plugin: EpochPlugin, aiSummaries: Record<string, AiSummaryRecord>): void {
+export function applyAiSummaries(plugin: EpochPlugin, aiSummaries: Record<string, AiSummaryRecord>): Set<string> {
+	const affectedPaths = new Set<string>();
+	if (Object.keys(aiSummaries).length === 0) return affectedPaths;
 	const runtime = plugin as unknown as EpochSummariesRuntime;
 	const files = runtime.indexer?.files ?? {};
 	const index = runtime.indexer?.index ?? {};
-	const map = aiSummaries ?? {};
 
 	const applyToEntry = (entry: StoreEntry | null | undefined): void => {
 		if (!entry) return;
@@ -151,11 +152,12 @@ export function applyAiSummaries(plugin: EpochPlugin, aiSummaries: Record<string
 		const date = String(entry.date ?? "");
 		if (!filePath || !date) return;
 		const gt = groupTypeForEntry(entry as DateEntry);
-		const rec = map[aiSummaryKey(filePath, date, gt)];
+		const rec = aiSummaries[aiSummaryKey(filePath, date, gt)];
 		if (!rec) return;
 		entry.aiSummary = rec.s;
 		entry.aiSummaryInputHash = rec.h;
 		entry.aiSummaryVisible = rec.v === 1;
+		affectedPaths.add(filePath);
 	};
 
 	for (const data of Object.values(files)) {
@@ -184,6 +186,7 @@ export function applyAiSummaries(plugin: EpochPlugin, aiSummaries: Record<string
 			applyToEntry(e);
 		}
 	}
+	return affectedPaths;
 }
 
 export async function loadEpochSummariesFromDisk(

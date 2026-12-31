@@ -5,6 +5,7 @@ import { canonicalizeTopicTerm, isNoTopicSentinel } from "utils";
 import { getDirectLinkedPaths, getSameTagPaths } from "./similarity/graph";
 import { getTermVocabulary } from "./similarity/topic";
 import { embeddingsSimilarityEnabled, isTopicSimilarityEnabled } from "./similarity/config";
+import { editorQuietDelay } from "./editor-activity";
 import {
 	getEffectiveSimilarityThreshold,
 	getEffectiveSimilarityUseLinks,
@@ -213,15 +214,21 @@ export function buildTopicCandidatesFromSeeds(params: {
 export const inheritedMarkMethods: InheritedMarkMethods = {
 	scheduleInheritedMarkRecompute(this: EpochPlugin, reason?: string): void {
 		try {
+			if (reason === "index" && !this.hasProAccess?.()) return;
 			const runtime = this as unknown as InheritedRuntime;
 			runtime.__epochInheritedMarkRecomputeReason = String(reason || runtime.__epochInheritedMarkRecomputeReason || "");
 			if (runtime.__epochInheritedMarkRecomputeTimer != null) return;
-			runtime.__epochInheritedMarkRecomputeTimer = window.setTimeout(() => {
+			const run = () => {
+				const pendingReason = runtime.__epochInheritedMarkRecomputeReason;
+				const quietDelay = pendingReason === "index" ? editorQuietDelay(this) : 0;
+				if (quietDelay > 0) {
+					runtime.__epochInheritedMarkRecomputeTimer = window.setTimeout(run, quietDelay);
+					return;
+				}
 				runtime.__epochInheritedMarkRecomputeTimer = null;
-				void this.recomputeInheritedMarksNow(runtime.__epochInheritedMarkRecomputeReason).catch(() => {
-					// swallow
-				});
-			}, 250);
+				void this.recomputeInheritedMarksNow(pendingReason).catch(() => undefined);
+			};
+			runtime.__epochInheritedMarkRecomputeTimer = window.setTimeout(run, 250);
 		} catch {
 			// ignore
 		}

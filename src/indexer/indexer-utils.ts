@@ -1,10 +1,5 @@
 import type { EpochIndex, DateEntry } from "./types";
 
-function dateKey(d: string) {
-	const [yyyy, mm, dd] = [d.slice(0, 4), d.slice(5, 7), d.slice(8, 10)];
-	return Number(`${yyyy}${mm}${dd}`);
-}
-
 function trackedTimestamp(entry: DateEntry): number {
 	if (!entry || entry.source !== "tracked") return Number.NEGATIVE_INFINITY;
 	const raw = entry.trackedTime;
@@ -27,59 +22,62 @@ function isSyntheticPinnedTodayClone(entry: DateEntry): boolean {
 	return !!originalDate && !!date && originalDate !== date;
 }
 
+function pinnedRank(entry: DateEntry): number {
+	if (isSyntheticPinnedTodayClone(entry)) return 0;
+	return entry.pinned === true ? 1 : 2;
+}
+
+function sourceRank(entry: DateEntry): number {
+	if (entry.source === "tracked") return 0;
+	return entry.source === "content" ? 1 : 2;
+}
+
+function compareEntries(a: DateEntry, b: DateEntry): number {
+	const order = pinnedRank(a) - pinnedRank(b) || sourceRank(a) - sourceRank(b) || a.file.localeCompare(b.file);
+	if (order !== 0) return order;
+	if (a.source === "tracked" && b.source === "tracked") {
+		const timeA = trackedTimestamp(a);
+		const timeB = trackedTimestamp(b);
+		if (timeA !== timeB) return timeB - timeA;
+	}
+	return a.blockStart - b.blockStart;
+}
+
 export function sortIndex(index: EpochIndex): EpochIndex {
 	const out: EpochIndex = {};
-	const dates = Object.keys(index).sort((a, b) => dateKey(a) - dateKey(b));
-
-	for (const d of dates) {
-		const entries = index[d].slice();
-		entries.sort((a, b) => {
-			const pinnedRank = (entry: DateEntry) => {
-				if (isSyntheticPinnedTodayClone(entry)) return 0;
-				if (entry.pinned === true) return 1;
-				return 2;
-			};
-			const sourceRank = (entry: DateEntry) => {
-				switch (entry.source) {
-					case "tracked":
-						return 0;
-					case "content":
-						return 1;
-					case "namedate":
-					case "cdate":
-					default:
-						return 2;
-				}
-			};
-			const pinA = pinnedRank(a);
-			const pinB = pinnedRank(b);
-			if (pinA !== pinB) return pinA - pinB;
-			const srcA = sourceRank(a);
-			const srcB = sourceRank(b);
-			if (srcA !== srcB) return srcA - srcB;
-			const fileCmp = a.file.localeCompare(b.file);
-			if (fileCmp !== 0) return fileCmp;
-			if (a.source === "tracked" && b.source === "tracked") {
-				const timeA = trackedTimestamp(a);
-				const timeB = trackedTimestamp(b);
-				if (timeA !== timeB) return timeB - timeA;
-			}
-			return a.blockStart - b.blockStart;
-		});
-		out[d] = entries;
+	for (const date of Object.keys(index).sort()) {
+		const entries = index[date].slice();
+		if (entries.length > 1) entries.sort(compareEntries);
+		out[date] = entries;
 	}
 	return out;
 }
 
 export function removeEntriesForFile(index: EpochIndex, path: string) {
+	const keep = (entry: DateEntry) => entry.file !== path;
 	for (const key of Object.keys(index)) {
-		const filtered = index[key].filter(entry => entry.file !== path);
-		if (filtered.length) {
-			index[key] = filtered;
-		} else {
+		const entries = index[key];
+		if (entries.length === 0) {
 			delete index[key];
+		} else if (!entries.every(keep)) {
+			const filtered = entries.filter(keep);
+			if (filtered.length > 0) index[key] = filtered;
+			else delete index[key];
 		}
 	}
+}
+
+export type EntryBatch = Map<string, DateEntry[]>;
+
+export function applyEntryBatch(index: EpochIndex, batch: EntryBatch, replaceNotes = false): EpochIndex {
+	const next: EpochIndex = {};
+	for (const [date, entries] of Object.entries(index)) {
+		if (!Array.isArray(entries)) continue;
+		const kept = entries.filter((entry) => entry && (replaceNotes ? entry.file?.startsWith("epoch://") : !batch.has(entry.file)));
+		if (kept.length > 0) next[date] = kept;
+	}
+	for (const entries of batch.values()) addEntries(next, entries);
+	return sortIndex(next);
 }
 
 export function addEntries(index: EpochIndex, entries: DateEntry[]) {

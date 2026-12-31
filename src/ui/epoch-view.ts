@@ -346,6 +346,7 @@ export class EpochView extends ItemView {
 	}
 
 	private refreshSyncedEpochAvailability(): void {
+		if (this.plugin?.settings?.generateEpochs === false || this.plugin?.hasProAccess?.() === false) return;
 		const index = this.plugin?.indexer?.index;
 		// During rebuild/refresh flows, the in-memory index can be temporarily empty or unset.
 		// Do not treat that transient state as "epochs unavailable" (it can cause epochs view

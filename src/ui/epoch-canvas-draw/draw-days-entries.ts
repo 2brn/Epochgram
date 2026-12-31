@@ -36,31 +36,12 @@ export function computeRenderIndicesAndEntries(params: {
 		scale: s.scale
 	});
 
-	if (epochsViewActive) {
-		const epochIndices = getEpochEntryIndicesInRange({
-			canvas,
-			anyS: s,
-			today,
-			epochBucket,
-			minIndex,
-			maxIndex
-		});
-		if (epochIndices.length) {
-			renderIndices = mergeSortedUnique(renderIndices, epochIndices);
-		}
-	}
-
-	if (!epochsViewActive) {
-		const entryIndices = getEntryIndicesWithAnyRecordsInRange({
-			canvas,
-			anyS: s,
-			today,
-			minIndex,
-			maxIndex
-		});
-		if (entryIndices.length) {
-			renderIndices = mergeSortedUnique(renderIndices, entryIndices);
-		}
+	if (renderIndices.length < maxIndex - minIndex + 1) {
+		const range = { canvas, anyS: s, today, minIndex, maxIndex };
+		const entryIndices = epochsViewActive
+			? getEpochEntryIndicesInRange({ ...range, epochBucket })
+			: getEntryIndicesWithAnyRecordsInRange(range);
+		if (entryIndices.length) renderIndices = mergeSortedUnique(renderIndices, entryIndices);
 	}
 
 	const entriesByIndex = new Map<number, DateEntry[]>();

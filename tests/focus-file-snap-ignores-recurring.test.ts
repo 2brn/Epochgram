@@ -17,6 +17,7 @@ vi.mock("../src/ui/entry-helpers", () => {
 });
 
 import { snapToFile } from "../src/ui/epoch-canvas-focus";
+import { getEntriesForDate } from "../src/ui/entry-helpers";
 import { BASE_SPACING, FOCUS_ANCHOR_RATIO, MS_PER_DAY } from "../src/ui/epoch-canvas-constants";
 
 function makeCanvas(index: any): any {
@@ -94,6 +95,15 @@ describe("file focus/snap chooses the nearest visible date", () => {
 		const anchorY = 800 * FOCUS_ANCHOR_RATIO;
 		const expectedOffsetNonRecurring = anchorY - worldYNonRecurring;
 		expect(canvas.offsetY).toBe(expectedOffsetNonRecurring);
+	});
+
+	test("does not filter unrelated dates when opening a note that has not reached the timeline yet", () => {
+		const canvas = makeCanvas({
+			"2020-01-01": [nonRecurringOld],
+			"2020-01-02": [recurringNew]
+		});
+		expect(snapToFile(canvas, "new-note.md", null, { draw: false })).toBe(false);
+		expect(getEntriesForDate).not.toHaveBeenCalled();
 	});
 
 	test("snapToFile uses recurring when it is the only visible match", () => {

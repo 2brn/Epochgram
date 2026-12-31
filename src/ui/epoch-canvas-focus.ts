@@ -81,7 +81,8 @@ function getNearestVisibleFileFocusTarget(
 	filePath: string
 ): FileFocusTarget | null {
 	let best: FileFocusTarget | null = null;
-	for (const dateKey of Object.keys(state.index)) {
+	for (const [dateKey, entries] of Object.entries(state.index)) {
+		if (!Array.isArray(entries) || !entries.some(entry => entry?.file === filePath)) continue;
 		const date = dateKeyToDate(dateKey);
 		if (!date) continue;
 		const entry = pickEntryForFile(canvas, getEntriesForDate(canvas, date), filePath, null);

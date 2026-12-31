@@ -13,7 +13,8 @@ import {
 import type { EpochPlugin } from "../main";
 import { parseAnyDates } from "./extractor";
 import { formatDate, frontmatterToIndexTokens, parseDateFromDailyNoteFormat } from "../utils";
-import { sortIndex } from "./indexer-utils";
+import { applyEntryBatch, sortIndex, type EntryBatch } from "./indexer-utils";
+import { createWorkSlicer } from "./work-slice";
 import { cloneTrackedDates } from "./file-index-factory";
 import { resolveSummaryForFile, stripDatesFromContentSummaryText } from "./summary-helpers";
 import { resolveFrontmatterSuppressionFlags } from "./frontmatter-flags";
@@ -21,7 +22,7 @@ import { mergeConsecutiveEntries } from "./content-merger";
 import { normalizeSnapshotValue } from "./snapshot-helpers";
 import { processFileInternal } from "./process-file";
 import { isTrackChangesConfigured } from "../plugin/pro-feature-state";
-import { updateAggregatedEntriesInternal } from "./update-aggregated-entries";
+import { updateAggregatedEntriesInternal, type AggregatedEntryOptions } from "./update-aggregated-entries";
 import { updateTrackedDatesInternal } from "./update-tracked-dates";
 import type { IndexerPipeline } from "./pipeline";
 import { MAX_MARK_COLORS } from "../ui/mark-colors";
@@ -61,11 +62,10 @@ import {
 } from "./tracked-baseline";
 import { removeFile, renameFile } from "./file-ops";
 
-export interface ProcessOptions {
+export interface ProcessOptions extends AggregatedEntryOptions {
 	skipTrackedUpdate?: boolean;
 	reason?: "rebuild" | "modify" | "track" | "create" | "open" | "rename";
 	previous?: FileIndexData;
-	skipSort?: boolean;
 }
 
 export class Indexer {
@@ -74,17 +74,19 @@ export class Indexer {
 	private latestLines: Record<string, string[]> = {};
 	private pipelineCache: IndexerPipeline | null = null;
 	private lastSyntheticRefreshTodayKey: string | null = null;
+	private scanMutations: Set<string> | null = null;
+	private diskSnapshotRevision = 0;
 
 	constructor(private plugin: unknown) {}
 
-	private getPipeline(): IndexerPipeline {
-		if (this.pipelineCache) return this.pipelineCache;
+	private getPipeline(scan?: Pick<IndexerPipeline, "files" | "latestLines">): IndexerPipeline {
+		if (!scan && this.pipelineCache) return this.pipelineCache;
 		const getIndex = (): EpochIndex => this.index;
 		const setIndex = (v: EpochIndex) => {
 			this.index = v;
 		};
-		const getFiles = (): Record<string, FileIndexData> => this.files;
-		const getLatestLines = (): Record<string, string[]> => this.latestLines;
+		const getFiles = (): Record<string, FileIndexData> => scan?.files ?? this.files;
+		const getLatestLines = (): Record<string, string[]> => scan?.latestLines ?? this.latestLines;
 		const getPlugin = (): EpochPlugin => this.plugin as EpochPlugin;
 		const pipeline: IndexerPipeline = {
 			get plugin(): EpochPlugin {
@@ -107,12 +109,14 @@ export class Indexer {
 			buildNamedDateEntries: this.buildNamedDateEntries.bind(this),
 			buildContentDates: this.buildContentDates.bind(this),
 			updateTrackedDates: this.updateTrackedDates.bind(this),
-			updateAggregatedEntries: this.updateAggregatedEntries.bind(this),
+			updateAggregatedEntries: scan
+				? (path, options) => updateAggregatedEntriesInternal(pipeline, path, options)
+				: this.updateAggregatedEntries.bind(this),
 			buildMergedDates: this.buildMergedDates.bind(this),
 			today: this.today.bind(this),
 			isDateBefore: this.isDateBefore.bind(this)
 		};
-		this.pipelineCache = pipeline;
+		if (!scan) this.pipelineCache = pipeline;
 		return pipeline;
 	}
 
@@ -168,6 +172,16 @@ export class Indexer {
 		return true;
 	}
 
+	snapshotForDisk(): { data: SerializedEpochIndex; isCurrent: () => boolean } {
+		const files = this.files;
+		const index = this.index;
+		const revision = this.diskSnapshotRevision;
+		return {
+			data: { files: { ...files }, dates: { ...index } },
+			isCurrent: () => this.files === files && this.index === index && this.diskSnapshotRevision === revision,
+		};
+	}
+
 	toJSON(): SerializedEpochIndex {
 		return normalizeSerializedEpochIndexForDisk({
 			files: this.files,
@@ -176,111 +190,92 @@ export class Indexer {
 	}
 
 	async rebuildAll(files: TFile[], onProgress?: (processed: number, total: number) => void) {
-		const previousFiles = this.files;
-		const previousIndex = this.index;
-		const preservedEpochs: Record<string, DateEntry[]> = {};
-		for (const [date, entries] of Object.entries(previousIndex ?? {})) {
-			if (!Array.isArray(entries) || entries.length === 0) continue;
-			const kept = entries.filter((e) => {
-				if (!e) return false;
-				return String(e.file || "").startsWith("epoch://");
-			});
-			if (kept.length > 0) {
-				preservedEpochs[date] = kept;
-			}
-		}
-
-		this.files = {};
-		this.index = {};
-		const total = files.length;
-		let processed = 0;
-		for (const file of files) {
-			try {
-				const pluginRuntime = this.plugin as { __epochCancelRequestedAt?: { index?: number } };
-				const cancelMap = pluginRuntime.__epochCancelRequestedAt;
-				if (cancelMap && typeof cancelMap.index === "number" && cancelMap.index > 0) {
-					// Restore previous in-memory state so cancel doesn't wipe the index.
-					this.files = previousFiles;
-					this.index = previousIndex;
-					throw Object.assign(new Error("EPOCH_CANCELLED"), { code: "EPOCH_CANCELLED" });
-				}
-			} catch (e: unknown) {
-				const message = e instanceof Error ? e.message : "";
-				const code = typeof e === "object" && e !== null && "code" in e ? (e as { code?: unknown }).code : undefined;
-				if (message === "EPOCH_CANCELLED" || code === "EPOCH_CANCELLED") throw e;
-				// ignore
-			}
-			await this.processFile(file, {
-				skipTrackedUpdate: true,
-				reason: "rebuild",
-				previous: previousFiles[file.path],
-				skipSort: true
-			});
-			processed++;
-			onProgress?.(processed, total);
-		}
-
-		for (const [date, kept] of Object.entries(preservedEpochs)) {
-			const current = this.index[date];
-			const next: DateEntry[] = Array.isArray(current) ? current.slice() : [];
-			for (const e of kept) {
-				const bucket = String(e.epochBucket || "");
-				const start = String(e.epochStart || "");
-				const file = String(e.file || "");
-				const exists = next.some((x) => {
-					if (!x) return false;
-					if (!String(x.file || "").startsWith("epoch://")) return false;
-					return String(x.epochBucket || "") === bucket && String(x.epochStart || "") === start && String(x.file || "") === file;
-				});
-				if (!exists) next.push(e);
-			}
-			this.index[date] = next;
-		}
-
-		this.index = sortIndex(this.index);
+		await this.scanVault(files, true, onProgress);
 	}
 
 	async reprocessAll(files: TFile[], onProgress?: (processed: number, total: number) => void) {
-		const total = files.length;
-		let processed = 0;
-		const seen = new Set<string>();
-		for (const file of files) {
-			try {
-				const pluginRuntime = this.plugin as { __epochCancelRequestedAt?: { index?: number } };
-				const cancelMap = pluginRuntime.__epochCancelRequestedAt;
-				if (cancelMap && typeof cancelMap.index === "number" && cancelMap.index > 0) {
-					throw Object.assign(new Error("EPOCH_CANCELLED"), { code: "EPOCH_CANCELLED" });
-				}
-			} catch (e: unknown) {
-				const message = e instanceof Error ? e.message : "";
-				const code = typeof e === "object" && e !== null && "code" in e ? (e as { code?: unknown }).code : undefined;
-				if (message === "EPOCH_CANCELLED" || code === "EPOCH_CANCELLED") throw e;
-				// ignore
-			}
-			seen.add(file.path);
-			await this.processFile(file, {
-				skipTrackedUpdate: true,
-				reason: "rebuild",
-				skipSort: true
-			});
-			processed++;
-			onProgress?.(processed, total);
-		}
+		if (files.length > 0) await this.scanVault(files, false, onProgress);
+	}
 
-		if (seen.size > 0) {
-			const knownPaths = Object.keys(this.files);
-			for (const path of knownPaths) {
-				if (!seen.has(path)) {
-					this.removeFile(path);
+	private async scanVault(
+		files: TFile[],
+		replaceNotes: boolean,
+		onProgress?: (processed: number, total: number) => void
+	): Promise<void> {
+		const pipeline = this.getPipeline({
+			files: replaceNotes ? {} : { ...this.files },
+			latestLines: { ...this.latestLines }
+		});
+		const entryBatch: EntryBatch = new Map();
+		const takeBreak = createWorkSlicer();
+		const owner = pipeline.plugin.indexer;
+		const mutations = new Set<string>();
+		this.scanMutations = mutations;
+		try {
+			let processed = 0;
+			for (const file of files) {
+				if (pipeline.plugin.indexer !== owner) return;
+				this.throwIfIndexCancelled();
+				mutations.delete(file.path);
+				await processFileInternal(pipeline, file, {
+					skipTrackedUpdate: true,
+					reason: "rebuild",
+					previous: this.files[file.path],
+					entryBatch
+				});
+				onProgress?.(++processed, files.length);
+				const pause = takeBreak();
+				if (pause) await pause;
+			}
+			if (!replaceNotes) {
+				for (const path of Object.keys(pipeline.files)) {
+					if (pipeline.plugin.indexer !== owner) return;
+					if (entryBatch.has(path)) continue;
+					this.throwIfIndexCancelled();
+					removeFile(pipeline, path, entryBatch);
+					const pause = takeBreak();
+					if (pause) await pause;
 				}
 			}
+			for (const path of mutations) {
+				if (pipeline.plugin.indexer !== owner) return;
+				this.throwIfIndexCancelled();
+				mutations.delete(path);
+				if (!pipeline.files[path]) continue;
+				const file = pipeline.plugin.app.vault.getAbstractFileByPath?.(path);
+				if (!(file instanceof TFile)) continue;
+				await processFileInternal(pipeline, file, {
+					skipTrackedUpdate: true,
+					reason: "rebuild",
+					previous: this.files[path],
+					entryBatch
+				});
+				const pause = takeBreak();
+				if (pause) await pause;
+			}
+			if (pipeline.plugin.indexer !== owner) return;
+			this.throwIfIndexCancelled();
+			this.index = applyEntryBatch(this.index, entryBatch, replaceNotes);
+			this.files = pipeline.files;
+			this.latestLines = pipeline.latestLines;
+		} finally {
+			if (this.scanMutations === mutations) this.scanMutations = null;
 		}
+	}
 
-		this.index = sortIndex(this.index);
+	private throwIfIndexCancelled(): void {
+		const plugin = this.plugin as { __epochCancelRequestedAt?: { index?: number } };
+		if ((plugin?.__epochCancelRequestedAt?.index ?? 0) > 0) {
+			throw Object.assign(new Error("EPOCH_CANCELLED"), { code: "EPOCH_CANCELLED" });
+		}
 	}
 
 	async processFile(file: TFile, options: ProcessOptions = {}) {
-		await processFileInternal(this.getPipeline(), file, options);
+		try {
+			await processFileInternal(this.getPipeline(), file, options);
+		} finally {
+			this.diskSnapshotRevision++;
+		}
 	}
 
 	public setFileReviewStateForAllRecords(path: string, reviewState: "draft" | "reviewed"): boolean {
@@ -376,6 +371,7 @@ export class Indexer {
 	}
 
 	removeFile(path: string) {
+		this.diskSnapshotRevision++;
 		removeFile(this, path);
 	}
 
@@ -388,6 +384,7 @@ export class Indexer {
 	}
 
 	prepareTrackedBaseline(): void {
+		this.diskSnapshotRevision++;
 		prepareTrackedBaseline(this);
 	}
 
@@ -400,7 +397,12 @@ export class Indexer {
 	}
 
 	async renameFile(oldPath: string, newPath: string) {
-		await renameFile(this, oldPath, newPath);
+		this.diskSnapshotRevision++;
+		try {
+			await renameFile(this, oldPath, newPath);
+		} finally {
+			this.diskSnapshotRevision++;
+		}
 	}
 
 	private buildFileDateEntry(
@@ -592,7 +594,9 @@ export class Indexer {
 		return a < b;
 	}
 
-	private updateAggregatedEntries(filePath: string, options: { skipSort?: boolean } = {}) {
+	private updateAggregatedEntries(filePath: string, options: AggregatedEntryOptions = {}) {
+		this.diskSnapshotRevision++;
+		this.scanMutations?.add(filePath);
 		updateAggregatedEntriesInternal(this.getPipeline(), filePath, options);
 	}
 

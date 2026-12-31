@@ -1,5 +1,6 @@
 import { Notice } from "obsidian";
 import type { EpochPlugin } from "../../main";
+import { editorQuietDelay } from "../editor-activity";
 
 type AiPersistState = {
 	aiBridgePersistTimer?: number | null;
@@ -11,7 +12,7 @@ function getErrorMessage(error: unknown): string {
 	return "Unknown error";
 }
 
-export function schedulePersist(plugin: EpochPlugin): void {
+export function schedulePersist(plugin: EpochPlugin, delayMs = 1500): void {
 	const state: AiPersistState = plugin;
 	if (state.aiBridgePersistTimer != null) return;
 	if (typeof window === "undefined") return;
@@ -19,11 +20,19 @@ export function schedulePersist(plugin: EpochPlugin): void {
 		void (async () => {
 			state.aiBridgePersistTimer = null;
 			try {
-				await plugin.persistIndex({ skipEnsure: true });
+				const indexer = plugin.indexer;
+				await plugin.indexLoadPromise?.catch(() => undefined);
+				if (plugin.indexer !== indexer) return;
+				const quietDelay = editorQuietDelay(plugin);
+				if (quietDelay > 0) {
+					schedulePersist(plugin, quietDelay);
+					return;
+				}
+				await plugin.persistIndex({ skipEnsure: true, skipSettings: true });
 				plugin.refreshEpochViews();
 			} catch (error) {
 				new Notice(`Failed to persist AI summaries: ${getErrorMessage(error)}`, 5000);
 			}
 		})();
-	}, 1500);
+	}, delayMs);
 }

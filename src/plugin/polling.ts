@@ -13,6 +13,7 @@ import {
 	readLocalActivationState
 } from "./local-activation-state";
 import { isTrackChangesEffective } from "./pro-feature-state";
+import { editorQuietDelay } from "./editor-activity";
 
 function fastStringSignature(input: string): string {
 	const s = input ?? "";
@@ -79,6 +80,8 @@ export const pollingMethods: PollingMethods = {
 			forceTermSimilarity = false,
 			forceEpochSummaries = false
 		} = options;
+		const forced = forceIndex || forceData || forceVectors || forceTermSimilarity || forceEpochSummaries;
+		if (!forced && editorQuietDelay(this) > 0) return;
 		if (this.indexPollInFlight) return;
 		if (this.indexLoadPromise) return;
 		if (!this.indexReady) return;

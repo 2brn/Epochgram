@@ -208,6 +208,19 @@ function dedupeNonEmptyLines(text: string): string {
 }
 
 export function handleBridgeResult(plugin: EpochPlugin, job: AiSummaryJob, result: { summary?: string; error?: string }): void {
+	const loading = plugin.indexLoadPromise;
+	if (loading) {
+		const indexer = plugin.indexer;
+		const apply = () => {
+			if (plugin.indexer === indexer) applyBridgeResult(plugin, job, result);
+		};
+		void loading.then(apply, apply).catch(() => undefined);
+		return;
+	}
+	applyBridgeResult(plugin, job, result);
+}
+
+function applyBridgeResult(plugin: EpochPlugin, job: AiSummaryJob, result: { summary?: string; error?: string }): void {
 	const runtime = getRuntime(plugin);
 	const extras = getJobExtras(job);
 	const tuning = getAiSummaryTuning(plugin);

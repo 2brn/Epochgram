@@ -20,6 +20,7 @@ import { focusDateIfNeeded } from "./epoch-canvas-focus";
 import { FolderTreeModal, TextPromptModal, confirmDeleteFileIfNeeded } from "./modals";
 import { formatDate } from "utils";
 import { getYamlDatePropertyKey } from "../plugin/frontmatter-keys";
+import { holdTimelineNoteOpen, pendingTimelineNoteOpen } from "../plugin/timeline-note-open";
 import { highlightSearchText } from "./search-highlight";
 
 type CanvasActionsAppLike = App & {
@@ -136,20 +137,30 @@ export async function createNoteForDate(
 		return `---\n${datePropertyKey}: ${ymd}\n---`;
 	};
 
-	await ensureParentFolders(path);
-	let initial = await buildInitialContent(path);
-	let file: TFile;
+	let releaseOpen = holdTimelineNoteOpen(app, path);
 	try {
-		file = await app.vault.create(path, initial);
-	} catch {
-		path = getNextDailyNoteCreatePath(canvas, pathDate).path;
 		await ensureParentFolders(path);
-		initial = await buildInitialContent(path);
-		file = await app.vault.create(path, initial);
-	}
-	await openFileAtLine(canvas, file.path, 0, undefined);
-	if (focus) {
-		focusDateIfNeeded(canvas, date, false);
+		let initial = await buildInitialContent(path);
+		let file: TFile;
+		try {
+			file = await app.vault.create(path, initial);
+		} catch {
+			releaseOpen(false);
+			path = getNextDailyNoteCreatePath(canvas, pathDate).path;
+			releaseOpen = holdTimelineNoteOpen(app, path);
+			await ensureParentFolders(path);
+			initial = await buildInitialContent(path);
+			file = await app.vault.create(path, initial);
+		}
+		const filePath = file.path;
+		state.suppressNextFocusScroll = filePath;
+		void pendingTimelineNoteOpen(app, filePath)?.then(() => {
+			if (state.suppressNextFocusScroll === filePath) state.suppressNextFocusScroll = null;
+		});
+		await openFileAtLine(canvas, filePath, 0, undefined);
+		if (focus) focusDateIfNeeded(canvas, date, false);
+	} finally {
+		releaseOpen();
 	}
 }
 

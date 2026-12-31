@@ -7,7 +7,7 @@ import { applyEntryState } from "./entry-state";
 import { normalizeSnapshotValue } from "./snapshot-helpers";
 import { computeTextHash, frontmatterToIndexTokens, isLikelyTextFileExtension, stripYamlFrontmatterBlock } from "../utils";
 import type { IndexerPipeline } from "./pipeline";
-import { removeEntriesForFile } from "./indexer-utils";
+import { removeEntriesForFile, type EntryBatch } from "./indexer-utils";
 import { markTimelineSearchIndexDirty, scheduleTimelineSearchCacheSave } from "../plugin/timeline-search-cache";
 import { parseRecurrenceFrontmatter } from "./recurrence";
 import { resolveFrontmatterSuppressionFlags } from "./frontmatter-flags";
@@ -85,7 +85,7 @@ function collectDates(data: FileIndexData | null | undefined): string[] {
 	return Array.from(out);
 }
 
-function removeFileFromIndexingPipeline(s: IndexerPipeline, path: string, previous: FileIndexData | null | undefined): void {
+function removeFileFromIndexingPipeline(s: IndexerPipeline, path: string, previous: FileIndexData | null | undefined, entryBatch?: EntryBatch): void {
 	let timelineMutated = false;
 	try {
 		const timelineSearchIndex = (s.plugin as unknown as ProcessFilePluginLike).timelineSearchIndex;
@@ -99,16 +99,13 @@ function removeFileFromIndexingPipeline(s: IndexerPipeline, path: string, previo
 		} catch {
 			// ignore
 		}
-		try {
-			scheduleTimelineSearchCacheSave(s.plugin);
-		} catch {
-			// ignore
-		}
+		if (!entryBatch) scheduleTimelineSearchCacheSave(s.plugin);
 	}
 
 	const affectedDates = collectDates(previous);
 	delete s.files[path];
-	removeEntriesForFile(s.index, path);
+	if (entryBatch) entryBatch.set(path, []);
+	else removeEntriesForFile(s.index, path);
 	delete s.latestLines[path];
 
 	if (affectedDates.length > 0 && typeof s.plugin?.enqueueEpochsForDateKeys === "function") {
@@ -147,7 +144,7 @@ export async function processFileInternal(
 	const normalizedContent = isText ? (normalizeSnapshotValue(rawContent) ?? "") : "";
 	const suppression = resolveFrontmatterSuppressionFlags(s.plugin, file, normalizedContent);
 	if (suppression.noindex) {
-		removeFileFromIndexingPipeline(s, file.path, previousData);
+		removeFileFromIndexingPipeline(s, file.path, previousData, options.entryBatch);
 		return;
 	}
 	const contentHash = isText ? computeTextHash(normalizedContent) : undefined;
@@ -490,17 +487,13 @@ export async function processFileInternal(
 				} catch {
 					// ignore
 				}
-				try {
-					scheduleTimelineSearchCacheSave(s.plugin);
-				} catch {
-					// ignore
-				}
+				if (!options.entryBatch) scheduleTimelineSearchCacheSave(s.plugin);
 			}
 		}
 	} catch {
 		// ignore
 	}
-	s.updateAggregatedEntries(file.path, { skipSort: options.skipSort === true });
+	s.updateAggregatedEntries(file.path, options);
 	// Drop cached lines after aggregation to prevent runaway memory usage.
 	if (isText) {
 		const reason = options.reason;

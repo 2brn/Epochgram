@@ -1,6 +1,9 @@
 import { TAbstractFile, TFile } from "obsidian";
 import type { EpochPlugin } from "../main";
-import { markTimelineSearchIndexDirty, scheduleTimelineSearchCacheSave } from "./timeline-search-cache";
+import { markTimelineSearchIndexDirty, saveTimelineSearchCache, scheduleTimelineSearchCacheSave } from "./timeline-search-cache";
+import { editorQuietDelay, recordEditorActivity } from "./editor-activity";
+import { pendingTimelineNoteOpen } from "./timeline-note-open";
+import { createWorkSlicer } from "../indexer/work-slice";
 import { normalizeSnapshotValue } from "../indexer/snapshot-helpers";
 import { computeTextHash } from "../utils";
 import { isTrackChangesEffective } from "./pro-feature-state";
@@ -10,7 +13,7 @@ const EDIT_PERSIST_DEFER_MS = 1800;
 const EDIT_REFRESH_DEFER_MS = 700;
 
 type DeferredProcessReason = "modify" | "track";
-type DeferredRefreshOptions = { forceSemanticRelated?: boolean };
+type MaintenanceQueue = "__epochEditProcessInFlight" | "__epochIndexResyncInFlight" | "__epochEditPersistInFlight";
 
 type FileIndexDataLike = {
 	indexedMtimeMs?: number;
@@ -29,6 +32,10 @@ type FileEventPluginState = EpochPlugin & {
 	__epochDeferredEditProcess?: Set<string>;
 	__epochDeferredEditReasonByPath?: Map<string, DeferredProcessReason>;
 	__epochDeferredEditProcessTimer?: number | null;
+	__epochEditProcessInFlight?: Promise<void>;
+	__epochIndexResyncInFlight?: Promise<void>;
+	__epochEditPersistInFlight?: Promise<void>;
+	__epochVaultMutationsInFlight?: Set<Promise<void>>;
 	__epochDeferredEditPersistTimer?: number | null;
 	__epochDeferredEditPersistPending?: boolean;
 	__epochDeferredEditRefreshTimer?: number | null;
@@ -45,6 +52,23 @@ type FileEventPluginState = EpochPlugin & {
 
 function state(plugin: EpochPlugin): FileEventPluginState {
 	return plugin;
+}
+
+function runMaintenance(plugin: EpochPlugin, key: MaintenanceQueue, run: () => Promise<void>): Promise<void> {
+	const pluginState = state(plugin);
+	const prior = pluginState[key] ?? Promise.resolve();
+	const task = prior.then(run, run).finally(() => {
+		if (pluginState[key] === task) delete pluginState[key];
+	});
+	pluginState[key] = task;
+	return task;
+}
+
+function trackVaultMutation(plugin: EpochPlugin, run: () => Promise<void>): Promise<void> {
+	const pending = state(plugin).__epochVaultMutationsInFlight ??= new Set();
+	const task = run().finally(() => { pending.delete(task); });
+	pending.add(task);
+	return task;
 }
 
 function getIndexData(plugin: EpochPlugin, path: string): FileIndexDataLike | null {
@@ -96,7 +120,7 @@ async function shouldSkipUnchangedModify(plugin: EpochPlugin, file: TFile, force
 	return false;
 }
 
-function scheduleDeferredEditPersist(plugin: EpochPlugin): void {
+function scheduleDeferredEditPersist(plugin: EpochPlugin, delayMs = EDIT_PERSIST_DEFER_MS): void {
 	const pluginState = state(plugin);
 	try {
 		pluginState.__epochDeferredEditPersistPending = true;
@@ -114,23 +138,35 @@ function scheduleDeferredEditPersist(plugin: EpochPlugin): void {
 			} catch {
 				// ignore
 			}
-			void flushDeferredEditPersist(plugin);
-		}, EDIT_PERSIST_DEFER_MS);
+			void runMaintenance(plugin, "__epochEditPersistInFlight", () => persistPendingEdits(plugin, true));
+		}, delayMs);
 	} catch {
 		// ignore
 	}
 }
 
-export async function flushDeferredEditPersist(plugin: EpochPlugin): Promise<void> {
+async function persistPendingEdits(plugin: EpochPlugin, background: boolean): Promise<void> {
 	const pluginState = state(plugin);
 	try {
 		if (pluginState.__epochDeferredEditPersistPending !== true) return;
+		if (plugin.indexLoadPromise || plugin.indexReady === false) {
+			scheduleDeferredEditPersist(plugin);
+			return;
+		}
+		const quietDelay = background ? editorQuietDelay(plugin) : 0;
+		if (quietDelay > 0) {
+			scheduleDeferredEditPersist(plugin, quietDelay);
+			return;
+		}
+		const timer = pluginState.__epochDeferredEditPersistTimer;
+		if (timer != null) window.clearTimeout(timer);
+		pluginState.__epochDeferredEditPersistTimer = null;
 		pluginState.__epochDeferredEditPersistPending = false;
 	} catch {
 		return;
 	}
 	try {
-		await plugin.persist({ skipEnsure: true });
+		await plugin.persist({ skipEnsure: true, skipSettings: true });
 	} catch {
 		try {
 			pluginState.__epochDeferredEditPersistPending = true;
@@ -141,12 +177,9 @@ export async function flushDeferredEditPersist(plugin: EpochPlugin): Promise<voi
 	}
 }
 
-function scheduleDeferredEditRefresh(plugin: EpochPlugin, options?: DeferredRefreshOptions): void {
+function scheduleDeferredEditRefresh(plugin: EpochPlugin, delayMs = EDIT_REFRESH_DEFER_MS): void {
 	const pluginState = state(plugin);
 	try {
-		if (options?.forceSemanticRelated === true) {
-			pluginState.__epochDeferredEditRefreshForceSemanticRelated = true;
-		}
 		const prior = pluginState.__epochDeferredEditRefreshTimer;
 		if (prior != null) {
 			try {
@@ -161,14 +194,28 @@ function scheduleDeferredEditRefresh(plugin: EpochPlugin, options?: DeferredRefr
 			} catch {
 				// ignore
 			}
-			void flushDeferredEditRefresh(plugin);
-		}, EDIT_REFRESH_DEFER_MS);
+			flushDeferredEditRefresh(plugin);
+		}, delayMs);
 	} catch {
 		// ignore
 	}
 }
 
-async function flushDeferredEditRefresh(plugin: EpochPlugin): Promise<void> {
+export function scheduleIndexMaintenance(plugin: EpochPlugin): void {
+	scheduleDeferredEditPersist(plugin);
+	scheduleDeferredEditRefresh(plugin);
+}
+
+function flushDeferredEditRefresh(plugin: EpochPlugin): void {
+	if (plugin.indexLoadPromise || plugin.indexReady === false) {
+		scheduleDeferredEditRefresh(plugin);
+		return;
+	}
+	const quietDelay = editorQuietDelay(plugin);
+	if (quietDelay > 0) {
+		scheduleDeferredEditRefresh(plugin, quietDelay);
+		return;
+	}
 	const pluginState = state(plugin);
 	let forceSemanticRelated = false;
 	try {
@@ -225,14 +272,18 @@ async function scheduleDeferredEditProcess(plugin: EpochPlugin): Promise<void> {
 			} catch {
 				// ignore
 			}
-			void flushDeferredEditProcess(plugin);
+			void flushDeferredEditProcess(plugin).catch(() => undefined);
 		}, EDIT_PROCESS_DEFER_MS);
 	} catch {
 		// ignore
 	}
 }
 
-async function flushDeferredEditProcess(plugin: EpochPlugin): Promise<void> {
+function flushDeferredEditProcess(plugin: EpochPlugin, limit = 50): Promise<void> {
+	return runMaintenance(plugin, "__epochEditProcessInFlight", () => processDeferredEditBatch(plugin, limit));
+}
+
+async function processDeferredEditBatch(plugin: EpochPlugin, limit: number): Promise<void> {
 	const pluginState = state(plugin);
 	let set: Set<string> | null = null;
 	let reasonByPath: Map<string, DeferredProcessReason> | null = null;
@@ -250,22 +301,17 @@ async function flushDeferredEditProcess(plugin: EpochPlugin): Promise<void> {
 		return;
 	}
 
-	const batch = Array.from(set).map((p) => String(p || "").trim()).filter(Boolean).slice(0, 50);
-	for (const p of batch) {
-		try {
-			set.delete(p);
-		} catch {
-			// ignore
-		}
-	}
-
+	const batch = Array.from(set).slice(0, limit);
 	let didSomething = false;
 	try {
 		await plugin.ensureIndexLoaded();
 		await plugin.waitForExcludedSync();
-		if (!plugin.indexReady) return;
-
+		const takeBreak = createWorkSlicer();
 		for (const p of batch) {
+			const pause = takeBreak();
+			if (pause) await pause;
+			if (plugin.indexLoadPromise || !plugin.indexReady) break;
+			set.delete(p);
 			const reason = (() => {
 				try {
 					return reasonByPath instanceof Map ? (reasonByPath.get(p) ?? "modify") : "modify";
@@ -318,10 +364,8 @@ async function flushDeferredEditProcess(plugin: EpochPlugin): Promise<void> {
 			}
 		}
 
-		if (didSomething) {
-			scheduleDeferredEditPersist(plugin);
-			scheduleDeferredEditRefresh(plugin);
-		}
+		if (didSomething) scheduleIndexMaintenance(plugin);
+		else if (pluginState.__epochDeferredEditRefreshForceSemanticRelated) scheduleDeferredEditRefresh(plugin);
 	} finally {
 		try {
 			if (set.size > 0) void scheduleDeferredEditProcess(plugin);
@@ -364,14 +408,18 @@ async function scheduleDeferredIndexResync(plugin: EpochPlugin): Promise<void> {
 			} catch {
 				// ignore
 			}
-			void flushDeferredIndexResync(plugin);
+			void flushDeferredIndexResync(plugin).catch(() => undefined);
 		}, 500);
 	} catch {
 		// ignore
 	}
 }
 
-async function flushDeferredIndexResync(plugin: EpochPlugin): Promise<void> {
+function flushDeferredIndexResync(plugin: EpochPlugin, limit = 50): Promise<void> {
+	return runMaintenance(plugin, "__epochIndexResyncInFlight", () => processDeferredResyncBatch(plugin, limit));
+}
+
+async function processDeferredResyncBatch(plugin: EpochPlugin, limit: number): Promise<void> {
 	const pluginState = state(plugin);
 	let set: Set<string> | null = null;
 	let forceSet: Set<string> | null = null;
@@ -390,22 +438,21 @@ async function flushDeferredIndexResync(plugin: EpochPlugin): Promise<void> {
 		return;
 	}
 
-	const batch = Array.from(set).map((p) => String(p || "").trim()).filter(Boolean).slice(0, 50);
-	for (const p of batch) {
-		try {
-			set.delete(p);
-		} catch {
-			// ignore
-		}
-	}
-
+	const batch = Array.from(set).slice(0, limit);
 	let didSomething = false;
 	try {
 		await plugin.ensureIndexLoaded();
 		await plugin.waitForExcludedSync();
-		if (!plugin.indexReady) return;
-
+		const takeBreak = createWorkSlicer();
 		for (const p of batch) {
+			const pause = takeBreak();
+			if (pause) await pause;
+			if (plugin.indexLoadPromise || !plugin.indexReady) break;
+			const opening = pendingTimelineNoteOpen(plugin.app, p);
+			if (opening) await opening;
+			if (plugin.indexLoadPromise || !plugin.indexReady) break;
+			set.delete(p);
+			if (!p) continue;
 			try {
 				const force = (() => {
 					try {
@@ -454,10 +501,7 @@ async function flushDeferredIndexResync(plugin: EpochPlugin): Promise<void> {
 			}
 		}
 
-		if (didSomething) {
-			scheduleDeferredEditPersist(plugin);
-			scheduleDeferredEditRefresh(plugin);
-		}
+		if (didSomething) scheduleIndexMaintenance(plugin);
 	} finally {
 		// If more work remains, schedule another flush.
 		try {
@@ -466,6 +510,24 @@ async function flushDeferredIndexResync(plugin: EpochPlugin): Promise<void> {
 			// ignore
 		}
 	}
+}
+
+export async function flushFileMaintenance(plugin: EpochPlugin): Promise<void> {
+	await plugin.indexLoadPromise?.catch(() => undefined);
+	if (plugin.indexReady === false) return;
+	const pluginState = state(plugin);
+	const mutations = pluginState.__epochVaultMutationsInFlight;
+	if (mutations?.size) await Promise.allSettled([...mutations]);
+	await flushDeferredIndexResync(plugin, Infinity);
+	await flushDeferredEditProcess(plugin, Infinity);
+	if (plugin.aiBridgePersistTimer != null) {
+		window.clearTimeout(plugin.aiBridgePersistTimer);
+		plugin.aiBridgePersistTimer = null;
+		pluginState.__epochDeferredEditPersistPending = true;
+	}
+	await runMaintenance(plugin, "__epochEditPersistInFlight", () => persistPendingEdits(plugin, false));
+	await plugin.waitForIndexWrites();
+	await saveTimelineSearchCache(plugin);
 }
 
 export interface FileEventMethods {
@@ -521,29 +583,31 @@ export const fileEventMethods: FileEventMethods = {
 				deferIndexResync(this, file.path);
 				return;
 			}
-			await this.ensureIndexLoaded();
-			await this.waitForExcludedSync();
-			if (!this.shouldIndexFile(file)) {
-				const removed = this.removePathsFromIndex([file.path]);
-				if (removed) {
-					await this.persist({ skipEnsure: true });
-					this.refreshEpochViews();
+			const createdPath = file.path;
+			const opening = pendingTimelineNoteOpen(this.app, createdPath);
+			await trackVaultMutation(this, async () => {
+				if (opening) await opening;
+				await this.ensureIndexLoaded();
+				await this.waitForExcludedSync();
+				if (opening && (file.path !== createdPath || this.app.vault.getAbstractFileByPath(createdPath) !== file)) return;
+				if (!this.shouldIndexFile(file)) {
+					const removed = this.removePathsFromIndex([file.path]);
+					if (removed) scheduleIndexMaintenance(this);
+					return;
 				}
-				return;
-			}
-			await this.indexer.processFile(file, { reason: "create" });
-			await this.persist({ skipEnsure: true });
-			try {
-				state(this).queueVectorUpdate?.(file.path);
-			} catch {
-				// ignore
-			}
-			try {
-				state(this).queueTermSimilarityUpdate?.(file.path);
-			} catch {
-				// ignore
-			}
-			this.refreshEpochViews();
+				await this.indexer.processFile(file, { reason: "create" });
+				scheduleIndexMaintenance(this);
+				try {
+					state(this).queueVectorUpdate?.(file.path);
+				} catch {
+					// ignore
+				}
+				try {
+					state(this).queueTermSimilarityUpdate?.(file.path);
+				} catch {
+					// ignore
+				}
+			});
 		});
 		this.registerEvent(createRef);
 		this.vaultEventRefs.push(createRef);
@@ -568,22 +632,23 @@ export const fileEventMethods: FileEventMethods = {
 				deferIndexResync(this, file.path);
 				return;
 			}
-			await this.ensureIndexLoaded();
-			await this.waitForExcludedSync();
-			if (this.isPluginDataFile(file.path)) return;
-			this.indexer.removeFile(file.path);
-			await this.persist({ skipEnsure: true });
-			try {
-				await state(this).removeVector?.(file.path);
-			} catch {
-				// ignore
-			}
-			try {
-				await state(this).removeTermSimilarity?.(file.path);
-			} catch {
-				// ignore
-			}
-			this.refreshEpochViews();
+			await trackVaultMutation(this, async () => {
+				await this.ensureIndexLoaded();
+				await this.waitForExcludedSync();
+				if (this.isPluginDataFile(file.path)) return;
+				this.indexer.removeFile(file.path);
+				scheduleIndexMaintenance(this);
+				try {
+					await state(this).removeVector?.(file.path);
+				} catch {
+					// ignore
+				}
+				try {
+					await state(this).removeTermSimilarity?.(file.path);
+				} catch {
+					// ignore
+				}
+			});
 		});
 		this.registerEvent(deleteRef);
 		this.vaultEventRefs.push(deleteRef);
@@ -621,69 +686,67 @@ export const fileEventMethods: FileEventMethods = {
 					deferIndexResync(this, file.path);
 					return;
 				}
-				await this.ensureIndexLoaded();
-				await this.waitForExcludedSync();
-				const newIndexable = this.shouldIndexFile(file);
-				const oldIndexable = this.shouldIndexPath(oldPath);
-				if (!newIndexable) {
-					const removedAny = this.removePathsFromIndex([oldPath, file.path]);
-					if (removedAny) {
-						await this.persist({ skipEnsure: true });
-						this.refreshEpochViews();
+				await trackVaultMutation(this, async () => {
+					await this.ensureIndexLoaded();
+					await this.waitForExcludedSync();
+					const newIndexable = this.shouldIndexFile(file);
+					const oldIndexable = this.shouldIndexPath(oldPath);
+					if (!newIndexable) {
+						const removedAny = this.removePathsFromIndex([oldPath, file.path]);
+						if (removedAny) scheduleIndexMaintenance(this);
+						return;
 					}
-					return;
-				}
-				if (!oldIndexable) {
-					this.removePathsFromIndex([oldPath]);
-					await this.indexer.processFile(file, { reason: "create" });
-					await this.persist({ skipEnsure: true });
-					this.refreshEpochViews();
-					return;
-				}
-				await this.indexer.renameFile(oldPath, file.path);
-				await this.persist({ skipEnsure: true });
-				try {
-					await state(this).renameVector?.(oldPath, file.path);
-				} catch {
-					// ignore
-				}
-				try {
-					await state(this).renameTermSimilarity?.(oldPath, file.path);
-				} catch {
-					// ignore
-				}
-				try {
-					// Path is part of the classification input; reclassify after rename.
-					state(this).queueTermSimilarityUpdate?.(file.path);
-				} catch {
-					// ignore
-				}
-				this.refreshEpochViews();
+					if (!oldIndexable) {
+						this.removePathsFromIndex([oldPath]);
+						await this.indexer.processFile(file, { reason: "create" });
+						scheduleIndexMaintenance(this);
+						return;
+					}
+					await this.indexer.renameFile(oldPath, file.path);
+					scheduleIndexMaintenance(this);
+					try {
+						await state(this).renameVector?.(oldPath, file.path);
+					} catch {
+						// ignore
+					}
+					try {
+						await state(this).renameTermSimilarity?.(oldPath, file.path);
+					} catch {
+						// ignore
+					}
+					try {
+						// Path is part of the classification input; reclassify after rename.
+						state(this).queueTermSimilarityUpdate?.(file.path);
+					} catch {
+						// ignore
+					}
+				});
 			}
 		);
 		this.registerEvent(renameRef);
 		this.vaultEventRefs.push(renameRef);
 
-		if (isTrackChangesEffective(this)) {
-			const queueTrackedChange = (file: TFile) => {
-				if (this.indexLoadPromise || !this.indexReady) {
-					deferIndexResync(this, file.path);
-					return;
-				}
-				deferEditProcess(this, file.path, "track");
-			};
+		const trackChanges = isTrackChangesEffective(this);
+		const queueTrackedChange = (file: TFile) => {
+			if (this.indexLoadPromise || !this.indexReady) deferIndexResync(this, file.path);
+			else deferEditProcess(this, file.path, "track");
+		};
+		const editRef = this.app.workspace.on("editor-change", (_editor, info) => {
+			recordEditorActivity(this);
+			if (!trackChanges) return;
+			const file = info?.file ?? this.app.workspace.getActiveFile();
+			if (file) queueTrackedChange(file);
+		});
+		this.registerEvent(editRef);
+		this.workspaceEventRefs.push(editRef);
 
-			const trackRef = this.app.workspace.on(
-				"editor-change",
-				(_editor, _info) => {
-					const file = this.app.workspace.getActiveFile();
-					if (!file) return;
-					queueTrackedChange(file);
-				}
-			);
-			this.registerEvent(trackRef);
-			this.workspaceEventRefs.push(trackRef);
+		const quitRef = this.app.workspace.on("quit", (tasks) => {
+			tasks.addPromise(flushFileMaintenance(this));
+		});
+		this.registerEvent(quitRef);
+		this.workspaceEventRefs.push(quitRef);
 
+		if (trackChanges) {
 			const trackModifyRef = this.app.vault.on("modify", (file: TAbstractFile) => {
 				if (!(file instanceof TFile)) return;
 				queueTrackedChange(file);
@@ -754,7 +817,7 @@ export const fileEventMethods: FileEventMethods = {
 						deferIndexResync(this, file.path);
 						return;
 					}
-					scheduleDeferredEditRefresh(this, { forceSemanticRelated: true });
+					state(this).__epochDeferredEditRefreshForceSemanticRelated = true;
 					deferEditProcess(this, file.path, "modify");
 				} catch {
 					// ignore

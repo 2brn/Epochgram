@@ -4,7 +4,7 @@ import { TimelineSearchIndex } from "../search/timeline-search-index";
 import type { SerializedEpochIndex } from "../indexer/types";
 import type { EpochPlugin } from "../main";
 import { normalizeSerializedEpochIndexForDisk } from "../indexer/disk-serialization";
-import { sortIndex } from "../indexer/indexer-utils";
+import { applyEntryBatch, type EntryBatch } from "../indexer/indexer-utils";
 import { updateAggregatedEntriesInternal } from "../indexer/update-aggregated-entries";
 import type { IndexerPipeline } from "../indexer/pipeline";
 import {
@@ -22,10 +22,12 @@ import { hydrateTimelineSearchIndexFromLoadedState } from "./timeline-search-hyd
 import {
 	bumpTimelineSearchIndexVersion,
 	loadTimelineSearchCache,
+	markTimelineSearchIndexDirty,
 	resetTimelineSearchCacheState,
 	saveTimelineSearchCache
 } from "./timeline-search-cache";
-import { flushDeferredEditPersist } from "./file-events";
+import { flushFileMaintenance, scheduleIndexMaintenance } from "./file-events";
+import { pendingTimelineNoteOpen } from "./timeline-note-open";
 import { clearSemanticRuntimeState, clearTopicRuntimeState } from "./maintenance/reset-helpers";
 import { getEpochgramDataPaths } from "./storage-paths";
 import { restartSimilarityStartupMaintenance } from "./similarity/startup-maintenance";
@@ -95,25 +97,25 @@ async function markMigrationCompleted(plugin: EpochPlugin, migrationId: string):
 }
 
 async function reapplySavedAiSummaries(plugin: EpochPlugin): Promise<void> {
+	const indexer = plugin.indexer;
 	try {
 		const loaded = await loadEpochSummariesFromDisk(plugin);
-		applyAiSummaries(plugin, loaded.aiSummaries);
-	} catch {
-		// ignore
-	}
-}
-
-function recomputeSummariesAfterAiRehydrate(plugin: EpochPlugin): void {
-	try {
-		const paths = plugin.indexer.getIndexedPaths();
-		for (const p of paths) {
+		if (plugin.indexer !== indexer) return;
+		const affectedPaths = applyAiSummaries(plugin, loaded.aiSummaries);
+		if (affectedPaths.size === 0) return;
+		const pipeline = indexer as unknown as IndexerPipeline;
+		const entryBatch: EntryBatch = new Map();
+		for (const path of affectedPaths) {
+			if (!pipeline.files[path]) continue;
 			try {
-				updateAggregatedEntriesInternal(plugin.indexer as unknown as IndexerPipeline, p, { skipSort: true });
+				updateAggregatedEntriesInternal(pipeline, path, { entryBatch });
 			} catch {
 				// ignore per-file failures
 			}
 		}
-		plugin.indexer.index = sortIndex(plugin.indexer.index);
+		if (entryBatch.size > 0) {
+			indexer.index = applyEntryBatch(indexer.index, entryBatch);
+		}
 	} catch {
 		// ignore
 	}
@@ -208,18 +210,13 @@ export const indexingMethods: IndexingMethods = {
 			await this.ensureIndexLoaded();
 		}
 		const indexer = this.indexer;
-		try {
-			state.timelineSearchIndex?.clear?.();
-		} catch {
-			// ignore
-		}
-		const hadTrackedBefore = this.indexer.hasTrackedChanges?.() ?? false;
-		if (baseline && isTrackChangesEffective(this)) {
-			this.indexer.prepareTrackedBaseline();
-		}
 		this.refreshExcludedMatchers();
 		await this.waitForExcludedSync();
 		if (this.indexer !== indexer) return;
+		if (!skipEnsure && state.indexLoadPromise) {
+			await state.indexLoadPromise;
+			return this.runIndexOperation(mode, options);
+		}
 
 		const files = this.getIndexableFiles();
 		const progressLabel = mode === "rebuild" ? "Indexing…" : "Indexing…";
@@ -264,11 +261,6 @@ export const indexingMethods: IndexingMethods = {
 				}
 			};
 
-		const operationPromise =
-			mode === "rebuild"
-				? this.indexer.rebuildAll(files, progressHandler)
-				: this.indexer.reprocessAll(files, progressHandler);
-
 		const isCancelledError = (e: unknown): boolean => {
 			try {
 				const err = e as { code?: unknown; message?: unknown };
@@ -280,110 +272,71 @@ export const indexingMethods: IndexingMethods = {
 			}
 		};
 
-		this.indexLoadPromise = (async () => {
-			try {
-				await operationPromise;
-			} catch (error) {
-				if (isCancelledError(error)) return;
-				throw error;
-			}
-		})();
 		state.indexReady = false;
-
-		let baselineCleanup = false;
-		let cancelled = false;
-		try {
+		const operation = Promise.resolve().then(async () => {
 			try {
-				await operationPromise;
-			} catch (e) {
-				if (isCancelledError(e)) {
-					cancelled = true;
-					return;
+				state.timelineSearchIndex?.clear?.();
+				markTimelineSearchIndexDirty(this);
+				const hadTrackedBefore = indexer.hasTrackedChanges?.() ?? false;
+				if (baseline && isTrackChangesEffective(this)) indexer.prepareTrackedBaseline();
+				try {
+					if (mode === "rebuild") await indexer.rebuildAll(files, progressHandler);
+					else await indexer.reprocessAll(files, progressHandler);
+				} catch (error) {
+					if (isCancelledError(error)) return;
+					throw error;
 				}
-				throw e;
+				let baselineCleanup = false;
+				if (this.indexer !== indexer) return;
+				if (baseline && mode === "rebuild" && isTrackChangesEffective(this)) {
+					const cleared = indexer.clearTrackedChanges();
+					const reset = indexer.resetTrackedBaseline();
+					baselineCleanup = cleared || reset;
+				}
+				if (mode === "rebuild") {
+					try {
+						await migrateIndexedFrontmatterOnce(this);
+					} catch {
+						// ignore
+					}
+				}
+				if (this.indexer !== indexer) return;
+				await this.persist({ skipEnsure: true });
+				if (this.indexer !== indexer) return;
+				if (isTrackChangesEffective(this) && !baseline && !hadTrackedBefore) {
+					const cleared = indexer.clearTrackedChanges();
+					if (cleared) await this.persist({ skipEnsure: true });
+				}
+				if (this.indexer !== indexer) return;
+				try {
+					await saveTimelineSearchCache(this);
+				} catch {
+					// ignore
+				}
+				if (!baselineCleanup && this.indexer === indexer) await reapplySavedAiSummaries(this);
+			} finally {
+				if (state.indexLoadPromise === operation) {
+					if (this.indexer === indexer) {
+						state.indexReady = true;
+						state.indexLoadPromise = null;
+					}
+					if (state.__epochCancelRequestedAt) delete state.__epochCancelRequestedAt.index;
+					if (Platform.isDesktop) {
+						cancelEpochDesktopTaskAnnouncement(this, `index:${mode}:start`);
+						if (!suppressNotices) clearEpochProgress(this, "index", 1500);
+					}
+				}
 			}
 			if (this.indexer !== indexer) return;
-			if (baseline && mode === "rebuild" && isTrackChangesEffective(this)) {
-				const cleared = this.indexer.clearTrackedChanges();
-				const reset = this.indexer.resetTrackedBaseline();
-				baselineCleanup = cleared || reset;
-			}
-			if (mode === "rebuild") {
-				try {
-					await migrateIndexedFrontmatterOnce(this);
-				} catch {
-					// ignore
-				}
-			}
-			if (this.indexer === indexer) await this.persist({ skipEnsure: true });
-		} finally {
-			if (this.indexer === indexer) {
-				state.indexReady = true;
-				state.indexLoadPromise = null;
-			}
-			try {
-				if (state.__epochCancelRequestedAt) {
-					delete state.__epochCancelRequestedAt.index;
-				}
-			} catch {
-				// ignore
-			}
-			try {
-				if (Platform.isDesktop) {
-					cancelEpochDesktopTaskAnnouncement(this, `index:${mode}:start`);
-				}
-			} catch {
-				// ignore
-			}
-			if (!suppressNotices && Platform.isDesktop) {
-				clearEpochProgress(this, "index", 1500);
-			}
-		}
-		if (cancelled || this.indexer !== indexer) return;
-
-		if (baseline && mode === "rebuild" && isTrackChangesEffective(this)) {
-			if (baselineCleanup) {
-				if (!suppressNotices) {
-					new Notice(successLabel);
-				}
-				try {
-					state.__epochTimelineSearchFocusToken = Number(state.__epochTimelineSearchFocusToken ?? 0) + 1;
-				} catch {
-					// ignore
-				}
-				this.refreshEpochViews();
-				return;
-			}
-		}
-
-		if (isTrackChangesEffective(this) && !baseline && !hadTrackedBefore) {
-			const cleared = this.indexer.clearTrackedChanges();
-			if (cleared) {
-				await this.persist({ skipEnsure: true });
-			}
-		}
-
-		if (!suppressNotices) {
-			new Notice(successLabel);
-		}
-		try {
-			await saveTimelineSearchCache(this);
-		} catch {
-			// ignore
-		}
-
-		await reapplySavedAiSummaries(this);
-		recomputeSummariesAfterAiRehydrate(this);
-
-		try {
+			if (!suppressNotices) new Notice(successLabel);
+			this.scheduleInheritedMarkRecompute?.("index");
 			if (mode === "rebuild") {
 				state.__epochTimelineSearchFocusToken = Number(state.__epochTimelineSearchFocusToken ?? 0) + 1;
 			}
-		} catch {
-			// ignore
-		}
-
-		this.refreshEpochViews();
+			this.refreshEpochViews();
+		});
+		state.indexLoadPromise = operation;
+		await operation;
 	},
 
 	async ensureIndexLoaded(this: EpochPlugin): Promise<void> {
@@ -413,6 +366,7 @@ export const indexingMethods: IndexingMethods = {
 		try {
 			const state = this as IndexingPluginState;
 			if (!file?.path) return;
+			if (pendingTimelineNoteOpen(this.app, file.path)) return;
 			if (!this.shouldIndexFile(file)) return;
 			if (this.indexer.isFileKnown(file.path)) return;
 
@@ -435,7 +389,7 @@ export const indexingMethods: IndexingMethods = {
 				if (this.indexer.isFileKnown(file.path)) return;
 
 				await this.indexer.processFile(file, { reason: "open" });
-				await this.persist({ skipEnsure: true });
+				scheduleIndexMaintenance(this);
 				try {
 					state.queueVectorUpdate?.(file.path);
 				} catch {
@@ -446,7 +400,6 @@ export const indexingMethods: IndexingMethods = {
 				} catch {
 					// ignore
 				}
-				this.refreshEpochViews();
 			} finally {
 				inFlight.delete(file.path);
 			}
@@ -461,14 +414,7 @@ export const indexingMethods: IndexingMethods = {
 			if (!this.indexFilePath || this.indexFilePath === getEpochgramDataPaths(this).indexFilePath) return;
 			await this.ensureIndexLoaded();
 			await this.waitForExcludedSync();
-			await flushDeferredEditPersist(this);
-			if (this.aiBridgePersistTimer != null) {
-				window.clearTimeout(this.aiBridgePersistTimer);
-				this.aiBridgePersistTimer = null;
-				await this.persist({ skipEnsure: true });
-			}
-			await saveTimelineSearchCache(this);
-			await this.waitForIndexWrites();
+			await flushFileMaintenance(this);
 
 			const paths = getEpochgramDataPaths(this);
 			if (this.indexFilePath === paths.indexFilePath) return;

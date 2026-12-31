@@ -1,4 +1,5 @@
 import MiniSearch, { type Query, type QueryCombination, type SearchResult } from 'minisearch'
+import { serializeSearchInSlices } from './background-search-serialization'
 
 type TimelineSearchDoc = {
 	id: string
@@ -211,6 +212,16 @@ export class TimelineSearchIndex {
 		} catch {
 			return null
 		}
+	}
+
+	async serializeCache(isCurrent: () => boolean = () => true): Promise<string | null> {
+		if (!this.initialized) this.clear()
+		if (!isCurrent()) return null
+		const mini = this.mini
+		const background = serializeSearchInSlices(mini, () => this.mini === mini && isCurrent())
+		if (background) return background
+		const serialized = this.serialize()
+		return serialized == null ? null : JSON.stringify(serialized)
 	}
 
 	loadSerialized(serialized: unknown): boolean {

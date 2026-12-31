@@ -144,6 +144,7 @@ describe("review state Sync reconciliation", () => {
 		(localDraft.files[PATH] as any).indexedSize = 42;
 		const adapter = new InterleavingAdapter(JSON.stringify(syncedReviewed));
 		await adapter.write("epochgram-index.json", JSON.stringify(initialDraft));
+		const read = vi.spyOn(adapter, "read");
 
 		const load = vi.fn(async () => {});
 		const plugin: any = {
@@ -157,6 +158,7 @@ describe("review state Sync reconciliation", () => {
 
 		await persistenceMethods.writeIndexToDisk.call(plugin, localDraft);
 
+		expect(read).toHaveBeenCalledTimes(3);
 		const saved = JSON.parse(await adapter.read("epochgram-index.json")) as SerializedEpochIndex;
 		expect(saved.files[PATH]?.cdate?.reviewState).toBe("reviewed");
 		expect(saved.files[PATH]?.indexedSize).toBe(42);

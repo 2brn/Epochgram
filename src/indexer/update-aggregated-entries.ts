@@ -1,4 +1,4 @@
-import { addEntries, removeEntriesForFile, sortIndex } from "./indexer-utils";
+import { addEntries, removeEntriesForFile, sortIndex, type EntryBatch } from "./indexer-utils";
 import { extractText, resolveSummaryForFile, stripDatesFromContentSummaryText } from "./summary-helpers";
 import { formatDate } from "utils";
 import { computeAiSummaryInputHash } from "utils";
@@ -46,18 +46,23 @@ function canExpandRecurringEntries(plugin: ProMethods): boolean {
 	}
 }
 
+export interface AggregatedEntryOptions {
+	skipSort?: boolean;
+	entryBatch?: EntryBatch;
+}
+
 export function updateAggregatedEntriesInternal(
 	s: IndexerPipeline,
 	filePath: string,
-	options: { skipSort?: boolean } = {}
+	options: AggregatedEntryOptions = {}
 ): void {
-	removeEntriesForFile(s.index, filePath);
+	const { entryBatch, skipSort } = options;
+	if (!entryBatch) removeEntriesForFile(s.index, filePath);
 
 	const data = s.files[filePath];
 	if (!data) {
-		if (!options.skipSort) {
-			s.index = sortIndex(s.index);
-		}
+		if (entryBatch) entryBatch.set(filePath, []);
+		else if (!skipSort) s.index = sortIndex(s.index);
 		return;
 	}
 
@@ -456,8 +461,12 @@ export function updateAggregatedEntriesInternal(
 		}
 	}
 
+	if (entryBatch) {
+		entryBatch.set(filePath, entries);
+		return;
+	}
 	addEntries(s.index, entries);
-	if (!options.skipSort) {
+	if (!skipSort) {
 		s.index = sortIndex(s.index);
 	}
 	// Inherited marks depend on the index contents (and mark colors). Compute them as part of
