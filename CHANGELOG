@@ -1,5 +1,10 @@
 # Epochgram changelog
 
+## [1.9.1] - 2027-01-01
+- Speed up index rebuilds in large vaults.
+- Reduce typing pauses by saving index and search snapshots in chunks and reconciling Sync changes in a background worker.
+- Open timeline-created notes before indexing them, and avoid unnecessary redraws.
+
 ## [1.9.0] - 2026-12-22
 - Added **Use Obsidian config folder** (on by default) to choose where Epochgram stores its data files without moving or copying them.
 
